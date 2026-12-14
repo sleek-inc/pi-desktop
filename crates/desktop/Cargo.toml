@@ -1,6 +1,6 @@
 [package]
 name = "pi-desktop"
-description = "Pi Desktop app (M2)"
+description = "Projects and sessions of remote pi coding agents, end-to-end sealed"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,3 +20,26 @@ notify-rust = "4.19.0"
 [features]
 # Lets scripts drive the app and take screenshots (debug builds).
 driver = ["gpui-kit/driver"]
+
+# Installers: `cargo packager --release -p pi-desktop` (see .github/workflows/release.yml).
+[package.metadata.packager]
+productName = "Pi Desktop"
+identifier = "com.sleek-inc.pi-desktop"
+category = "DeveloperTool"
+publisher = "Sleek Inc"
+authors = ["Sleek Inc"]
+copyright = "Copyright (c) 2026 Sleek Inc"
+homepage = "https://github.com/sleek-inc/pi-desktop"
+licenseFile = "../../LICENSE"
+beforePackagingCommand = "cargo build --release -p pi-desktop"
+outDir = "../../target/packages"
+binariesDir = "../../target/release"
+icons = ["assets/icon-32.png", "assets/icon-128.png", "assets/icon-256.png", "assets/icon-512.png"]
+deepLinkProtocols = [{ schemes = ["pidesktop"] }]
+
+[package.metadata.packager.deb]
+depends = ["libxkbcommon0", "libxkbcommon-x11-0", "libvulkan1", "libwayland-client0", "libfontconfig1"]
+section = "devel"
+
+[package.metadata.packager.macos]
+minimumSystemVersion = "12.0"

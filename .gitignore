@@ -1,6 +1,6 @@
-/target/
-node_modules/
-dist/
+.DS_Store
 .claude/worktrees/
 .pi-worktrees/
-.DS_Store
+/target/
+dist/
+node_modules/

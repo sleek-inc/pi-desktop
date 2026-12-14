@@ -136,6 +136,39 @@ That runs the relay and MongoDB as a single-node replica set. Put TLS in
 front (Caddy, nginx, a load balancer) and point hosts and clients at
 `wss://your-host/ws` with the same token.
 
+### Hosted relay
+
+`pi-relay --public-url https://relay.example.com` runs the relay with
+accounts instead of a shared token. People sign in at `/login` with an email
+link (`--smtp-url`) or GitHub (`--github-client-id`, `--github-client-secret`)
+and get an account token for Pi Desktop, `pi --rc --rc-token` and `pdctl
+--token`. Devices stay bound to their account, pairing never crosses
+accounts, and sealed history expires per plan (`--retention free=7,pro=90`
+days; `pi-relay admin set-plan <email> <plan>`). Billing isn't wired to a
+payment provider yet.
+
+### Pull requests
+
+`pdctl prs <project>` lists a project's open GitHub pull requests (through
+`gh` on the host), and `pdctl start <project> --pr 42 "review this"` starts a
+session in a worktree at the PR's head, diffed against its merge base.
+
+### Installing
+
+Tagging `v*` runs `.github/workflows/release.yml`: installers for Linux
+(.deb, AppImage), macOS (.app, .dmg) and Windows (NSIS), `pdctl` and
+`pi-relay` binaries, the relay image on GHCR, and `@sleek-inc/pi-rc` on npm.
+Signing and notarization run when the Apple and Windows certificate secrets
+are set; npm publishing needs `NPM_TOKEN`. Locally:
+
+```sh
+cargo install cargo-packager --locked
+cd crates/desktop && cargo packager --release
+```
+
+Installers register the `pidesktop://` scheme, so pairing links from the
+`pi --rc` screen and sign-in links from a hosted relay open the app.
+
 ### Settings
 
 | Flag (`pi --rc`) | Headless | Env | Default |
@@ -169,7 +202,7 @@ node packages/pi-rc/scripts/seal-vectors.ts && cargo test -p pi-seal
 - **M1** Relay on MongoDB, pairing with key commitment, end-to-end sealing, docker compose. *(done)*
 - **M2** GPUI desktop app: hosts, projects, sessions, streaming transcript, prompt, stop and steer. *(done)*
 - **M3** Parity: tool cards, diffs and finish actions, pickers, trust prompts, notifications, idle reaping. *(done; forks still to come)*
-- **M4** Signed installers, hosted relay with accounts, worktrees from pull requests.
+- **M4** Installers and release pipeline, hosted relay with accounts, worktrees from pull requests. *(done; signing needs certificates, billing needs a provider)*
 
 ## License
 

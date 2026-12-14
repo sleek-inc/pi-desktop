@@ -23,15 +23,18 @@
     ]
   },
   "bin": {
-    "pi-rc-headless": "./src/headless.ts"
+    "pi-rc-headless": "./dist/headless.js"
   },
   "files": [
     "src",
+    "dist",
     "README.md"
   ],
   "scripts": {
     "test": "node --test 'test/*.test.ts'",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "prepublishOnly": "npm run check && npm test && npm run build"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
@@ -44,5 +47,16 @@
   },
   "dependencies": {
     "@noble/post-quantum": "^0.8.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    }
   }
 }
