@@ -50,6 +50,9 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Exit 0 if the relay on --listen answers /healthz. For container
+    /// health checks, since the image has no shell or curl.
+    Health,
     /// Account administration on a hosted relay (needs --mongo-uri).
     Admin {
         #[command(subcommand)]
@@ -120,6 +123,21 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
 
+    if let Some(Cmd::Health) = &args.cmd {
+        let port = args.listen.port();
+        let url = format!("http://127.0.0.1:{port}/healthz");
+        let ok = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()?
+            .get(&url)
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        if !ok {
+            anyhow::bail!("{url} did not answer");
+        }
+        return Ok(());
+    }
     if let Some(Cmd::Admin { cmd }) = &args.cmd {
         let uri = args
             .mongo_uri

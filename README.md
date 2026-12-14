@@ -30,7 +30,7 @@ or project names.
 | `crates/relay` | `pi-relay`: axum + tokio relay on MongoDB, replay by `seq` |
 | `crates/client` | Client library: identity, pairing, sealed requests and streams |
 | `crates/cli` | `pdctl`: command-line client |
-| `deploy` | Docker compose for a self-hosted relay |
+| `deploy` | Docker compose for a self-hosted relay, and a Coolify version in `deploy/coolify` |
 | `crates/desktop` | Pi Desktop, the GPUI app |
 | `packages/pi-rc` | `@sleek-inc/pi-rc`: the pi extension behind `pi --rc` and `/rc` |
 
@@ -135,6 +135,11 @@ PI_RELAY_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker-compose.y
 That runs the relay and MongoDB as a single-node replica set. Put TLS in
 front (Caddy, nginx, a load balancer) and point hosts and clients at
 `wss://your-host/ws` with the same token.
+
+**On Coolify:** paste [`deploy/coolify/docker-compose.yml`](deploy/coolify)
+into *Docker Compose Empty* (or deploy this repository with the Docker
+Compose build pack). Coolify adds the domain and TLS and generates the token;
+[deploy/coolify/README.md](deploy/coolify/README.md) has the steps.
 
 ### Hosted relay
 

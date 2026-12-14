@@ -1,0 +1,52 @@
+# documentation: https://github.com/sleek-inc/pi-desktop/tree/main/deploy/coolify
+# slogan: Relay for Pi Desktop: reach your pi coding sessions from anywhere, sealed end to end.
+# category: development
+# tags: pi,pi-desktop,relay,websocket,coding-agent,remote
+# logo: svgs/pi-desktop.svg
+# port: 8787
+#
+# Pi Desktop relay with MongoDB, for Coolify. Paste this into
+# "Docker Compose Empty", or deploy the repository with the Docker Compose
+# build pack and Docker Compose Location /deploy/coolify/docker-compose.yml.
+# Coolify gives the relay a domain with TLS and generates the shared token;
+# hosts and clients connect to wss://<that domain>/ws with that token.
+
+services:
+  relay:
+    image: ghcr.io/sleek-inc/pi-relay:${PI_RELAY_TAG:-edge}
+    environment:
+      - SERVICE_URL_RELAY_8787
+      - PI_RELAY_TOKEN=${SERVICE_PASSWORD_64_RELAYTOKEN}
+      - PI_RELAY_MONGO_URI=mongodb://mongo:27017/pi_relay?replicaSet=rs0
+      - PI_RELAY_LISTEN=0.0.0.0:8787
+      - RUST_LOG=${RUST_LOG:-info}
+    depends_on:
+      mongo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/pi-relay", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+  mongo:
+    image: mongo:8
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    volumes:
+      - pi-relay-mongo:/data/db
+    healthcheck:
+      # Starts the single-node replica set on first boot, then reports health.
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "try { rs.status().ok } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'mongo:27017'}]}).ok }"
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 10s
+
+volumes:
+  pi-relay-mongo:
