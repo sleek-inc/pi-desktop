@@ -5,8 +5,11 @@
 use crate::config::{self, Settings};
 use crate::transcript::{Change, Item, ToolStatus, Transcript};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::diff::{Diff, DiffFile, DiffParseOptions, DiffState};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
@@ -17,10 +20,11 @@ use pi_client::Identity;
 use pi_client::live::{self, ConnState, Handle, Update};
 use pi_protocol::HostInfo;
 use pi_protocol::app::{
-    AppRequest, BaseChoice, HostUpdate, ProjectInfo, SessionState, SessionSummary,
+    AppRequest, BaseChoice, FinishAction, FinishResult, HostUpdate, ProjectInfo, SessionDiff,
+    SessionState, SessionSummary,
 };
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub struct AppView {
     runtime: tokio::runtime::Handle,
@@ -48,6 +52,21 @@ pub struct AppView {
     starting: bool,
     _subscriptions: Vec<Subscription>,
     _pump: Option<Task<()>>,
+    /// A start that waits for the user's trust answer: (prompt, question).
+    pending_trust: Option<(String, String)>,
+    /// Sessions that finished while not shown.
+    unread: HashSet<String>,
+    /// Patches of edit tool cards, by `session:call`.
+    tool_diffs: HashMap<String, Entity<DiffState>>,
+    /// Model and thinking level of running sessions.
+    session_model: HashMap<String, (String, String)>,
+    /// `provider/id` of every model the host offers.
+    models: Vec<String>,
+    /// Inputs for extension prompts that want text, by prompt id.
+    prompt_inputs: HashMap<String, Entity<InputState>>,
+    finishing: bool,
+    /// Prompt ids whose text input is created on the next render.
+    pending_inputs: Vec<String>,
 }
 
 fn state_label(s: SessionState) -> &'static str {
@@ -132,6 +151,14 @@ impl AppView {
             pairing: false,
             pairing_open: false,
             starting: false,
+            pending_trust: None,
+            unread: HashSet::new(),
+            tool_diffs: HashMap::new(),
+            session_model: HashMap::new(),
+            models: vec![],
+            prompt_inputs: HashMap::new(),
+            finishing: false,
+            pending_inputs: vec![],
             _subscriptions: subs,
             _pump: None,
         };
@@ -213,9 +240,20 @@ impl AppView {
                 }
                 HostUpdate::Session { session } => {
                     let list = self.sessions.entry(session.project_id.clone()).or_default();
-                    match list.iter_mut().find(|s| s.id == session.id) {
-                        Some(s) => *s = session,
-                        None => list.insert(0, session),
+                    let changed_state = match list.iter_mut().find(|s| s.id == session.id) {
+                        Some(s) => {
+                            let changed = s.state != session.state;
+                            *s = session;
+                            changed
+                        }
+                        None => {
+                            list.insert(0, session);
+                            true
+                        }
+                    };
+                    // Running counts on the project list follow session states.
+                    if changed_state {
+                        self.load_projects(&host_id, cx);
                     }
                 }
             },
@@ -225,9 +263,49 @@ impl AppView {
                     .entry(event.session_id.clone())
                     .or_default();
                 let before = t.items.len();
+                let was_running = t.running;
                 let change = t.apply(event.seq, &event.record);
                 let after = t.items.len();
-                if self.session.as_deref() == Some(event.session_id.as_str()) {
+                let settled = was_running && !t.running;
+                // Retained state for things rows show: patches and text answers.
+                let touched = match change {
+                    Change::Appended => before..after,
+                    Change::Updated(i) => i..i + 1,
+                    Change::None => 0..0,
+                };
+                for i in touched {
+                    let item = self.transcripts[&event.session_id].items[i].clone();
+                    match item {
+                        Item::Tool {
+                            call_id,
+                            patch: Some(patch),
+                            ..
+                        } => {
+                            let key = format!("{}:{call_id}", event.session_id);
+                            if !self.tool_diffs.contains_key(&key)
+                                && let Ok(files) = DiffFile::parse_with(
+                                    &patch,
+                                    DiffParseOptions::new().truncated_hunks(true),
+                                )
+                            {
+                                let state = cx.new(|cx| DiffState::new(files, cx));
+                                self.tool_diffs.insert(key, state);
+                            }
+                        }
+                        Item::Prompt { id, method, .. }
+                            if method == "input" || method == "editor" =>
+                        {
+                            self.pending_inputs.push(id);
+                        }
+                        _ => {}
+                    }
+                }
+                let shown = self.session.as_deref() == Some(event.session_id.as_str());
+                if settled && !shown {
+                    self.unread.insert(event.session_id.clone());
+                    notify_settled(&self.session_title_by_id(&event.session_id));
+                }
+                if shown {
                     self.scroller.update(cx, |s, cx| match change {
                         Change::Appended => {
                             let _ = s.append(after - before, cx);
@@ -409,7 +487,9 @@ impl AppView {
         if let Some(c) = &self.client {
             c.subscribe(&id, after);
         }
-        self.session = Some(id);
+        self.unread.remove(&id);
+        self.session = Some(id.clone());
+        self.load_model(&id, cx);
         cx.notify();
     }
 
@@ -469,40 +549,293 @@ impl AppView {
                     },
                 );
             }
-            None => {
-                self.starting = true;
-                let req = AppRequest::StartSession {
-                    project_id: project.clone(),
-                    name: None,
-                    prompt: Some(text),
-                    base: Some(BaseChoice::Default),
-                    model: None,
-                };
-                self.call(
-                    &host,
-                    req,
-                    cx,
-                    move |view, r: anyhow::Result<SessionSummary>, cx| {
-                        view.starting = false;
-                        match r {
-                            Ok(s) => {
-                                let id = s.id.clone();
-                                let list = view.sessions.entry(project).or_default();
-                                if !list.iter().any(|x| x.id == id) {
-                                    list.insert(0, s);
-                                }
-                                view.select_session(id, cx);
-                            }
-                            Err(e) => {
-                                view.notice =
-                                    Some((true, format!("Couldn't start the session: {e}").into()))
-                            }
-                        }
-                    },
-                );
-            }
+            None => self.start_session(project, text, None, cx),
         }
         cx.notify();
+    }
+
+    fn start_session(
+        &mut self,
+        project: String,
+        text: String,
+        trust: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        self.starting = true;
+        self.pending_trust = None;
+        let req = AppRequest::StartSession {
+            project_id: project.clone(),
+            name: None,
+            prompt: Some(text.clone()),
+            base: Some(BaseChoice::Default),
+            model: None,
+            trust,
+        };
+        self.call(
+            &host,
+            req,
+            cx,
+            move |view, r: anyhow::Result<SessionSummary>, cx| {
+                view.starting = false;
+                match r {
+                    Ok(s) => {
+                        let id = s.id.clone();
+                        let list = view.sessions.entry(project).or_default();
+                        if !list.iter().any(|x| x.id == id) {
+                            list.insert(0, s);
+                        }
+                        view.select_session(id, cx);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if let Some(q) = msg.strip_prefix("needs_trust: ") {
+                            view.pending_trust = Some((text, q.to_string()));
+                        } else {
+                            view.notice =
+                                Some((true, format!("Couldn't start the session: {msg}").into()));
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    fn session_title_by_id(&self, id: &str) -> String {
+        self.sessions
+            .values()
+            .flatten()
+            .find(|s| s.id == id)
+            .map(|s| self.session_title(s))
+            .unwrap_or_else(|| "A session".into())
+    }
+
+    /// Model and thinking level of a session whose pi is running, and the
+    /// models it can switch to. Stopped sessions are left alone, since asking
+    /// would start pi.
+    fn load_model(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let alive = self.current_session().is_some_and(|s| {
+            matches!(
+                s.state,
+                SessionState::Idle | SessionState::Running | SessionState::Starting
+            )
+        });
+        if !alive {
+            return;
+        }
+        let id = sid.to_string();
+        self.call(
+            &host,
+            AppRequest::Rpc {
+                session_id: sid.into(),
+                command: json!({"type": "get_state"}),
+            },
+            cx,
+            move |view, r: anyhow::Result<serde_json::Value>, _| {
+                if let Ok(state) = r {
+                    let model = state["model"]["provider"]
+                        .as_str()
+                        .zip(state["model"]["id"].as_str())
+                        .map(|(p, i)| format!("{p}/{i}"))
+                        .unwrap_or_default();
+                    let thinking = state["thinkingLevel"].as_str().unwrap_or("").to_string();
+                    view.session_model.insert(id, (model, thinking));
+                }
+            },
+        );
+        if self.models.is_empty() {
+            self.call(
+                &host,
+                AppRequest::Rpc {
+                    session_id: sid.into(),
+                    command: json!({"type": "get_available_models"}),
+                },
+                cx,
+                |view, r: anyhow::Result<serde_json::Value>, _| {
+                    if let Ok(v) = r {
+                        let list = v.get("models").unwrap_or(&v);
+                        view.models = list
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|m| {
+                                Some(format!("{}/{}", m["provider"].as_str()?, m["id"].as_str()?))
+                            })
+                            .collect();
+                    }
+                },
+            );
+        }
+    }
+
+    fn set_model(&mut self, model: String, cx: &mut Context<Self>) {
+        let (Some(host), Some(sid)) = (self.host.clone(), self.session.clone()) else {
+            return;
+        };
+        let Some((provider, id)) = model.split_once('/') else {
+            return;
+        };
+        let command = json!({"type": "set_model", "provider": provider, "modelId": id});
+        self.call(
+            &host,
+            AppRequest::Rpc {
+                session_id: sid.clone(),
+                command,
+            },
+            cx,
+            move |view, r: anyhow::Result<serde_json::Value>, _| match r {
+                Ok(_) => view.session_model.entry(sid).or_default().0 = model,
+                Err(e) => {
+                    view.notice = Some((true, format!("Couldn't switch the model: {e}").into()))
+                }
+            },
+        );
+    }
+
+    fn set_thinking(&mut self, level: &'static str, cx: &mut Context<Self>) {
+        let (Some(host), Some(sid)) = (self.host.clone(), self.session.clone()) else {
+            return;
+        };
+        let command = json!({"type": "set_thinking_level", "level": level});
+        self.call(
+            &host,
+            AppRequest::Rpc {
+                session_id: sid.clone(),
+                command,
+            },
+            cx,
+            move |view, r: anyhow::Result<serde_json::Value>, _| match r {
+                Ok(_) => view.session_model.entry(sid).or_default().1 = level.to_string(),
+                Err(e) => {
+                    view.notice = Some((true, format!("Couldn't change thinking: {e}").into()))
+                }
+            },
+        );
+    }
+
+    /// Answer an extension's question in the selected session.
+    fn answer_prompt(
+        &mut self,
+        prompt_id: String,
+        mut response: serde_json::Value,
+        shown: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(host), Some(sid)) = (self.host.clone(), self.session.clone()) else {
+            return;
+        };
+        if let Some(t) = self.transcripts.get_mut(&sid)
+            && let Some(i) = t.answer(&prompt_id, shown)
+        {
+            self.scroller.update(cx, |s, cx| {
+                let _ = s.remeasure_items(i..i + 1, cx);
+            });
+        }
+        response["id"] = json!(prompt_id);
+        self.call(
+            &host,
+            AppRequest::UiResponse {
+                session_id: sid,
+                response,
+            },
+            cx,
+            |view, r: anyhow::Result<serde_json::Value>, _| {
+                if let Err(e) = r {
+                    view.notice = Some((true, format!("Couldn't answer: {e}").into()));
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    /// Fetch the session's branch diff and show it with the finish actions.
+    fn open_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(host), Some(sid)) = (self.host.clone(), self.session.clone()) else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let view = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let result = client
+                .call_as::<SessionDiff>(
+                    &host,
+                    AppRequest::GetDiff {
+                        session_id: sid.clone(),
+                    },
+                )
+                .await;
+            let _ = cx.update(|window, cx| {
+                let Some(view) = view.upgrade() else { return };
+                match result {
+                    Err(e) => view.update(cx, |v, cx| {
+                        v.notice = Some((true, format!("Couldn't load the changes: {e}").into()));
+                        cx.notify();
+                    }),
+                    Ok(diff) => {
+                        let files = DiffFile::parse_with(
+                            &diff.patch,
+                            DiffParseOptions::new().truncated_hunks(true),
+                        )
+                        .unwrap_or_default();
+                        let state = cx.new(|cx| DiffState::new(files, cx));
+                        open_changes_sheet(view, sid, diff, state, window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish(
+        &mut self,
+        sid: String,
+        action: FinishAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        self.finishing = true;
+        window.close_sheet(cx);
+        self.call(
+            &host,
+            AppRequest::FinishSession {
+                session_id: sid.clone(),
+                action,
+                message: None,
+            },
+            cx,
+            move |view, r: anyhow::Result<FinishResult>, cx| {
+                view.finishing = false;
+                match r {
+                    Ok(res) => {
+                        let text = match &res.url {
+                            Some(u) => format!("{} Open a pull request: {u}", res.summary),
+                            None => res.summary.clone(),
+                        };
+                        view.notice = Some((false, text.into()));
+                        if matches!(action, FinishAction::Merge | FinishAction::Discard) {
+                            for list in view.sessions.values_mut() {
+                                list.retain(|s| s.id != sid);
+                            }
+                            if view.session.as_deref() == Some(sid.as_str()) {
+                                view.session = None;
+                                view.scroller.update(cx, |s, cx| s.reset(0, cx));
+                            }
+                        }
+                    }
+                    Err(e) => view.notice = Some((true, format!("Couldn't finish: {e}").into())),
+                }
+            },
+        );
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -774,6 +1107,9 @@ impl AppView {
                             .text_color(theme.muted_foreground)
                             .child(div().size(px(6.)).rounded_full().bg(state_color))
                             .child(state_label(s.state))
+                            .when(self.unread.contains(&s.id), |el| {
+                                el.child(div().text_color(theme.primary).child("· new"))
+                            })
                             .when_some(s.branch.clone(), |el, b| el.child(format!("· {b}"))),
                     )
                     .on_click(
@@ -784,7 +1120,7 @@ impl AppView {
         col
     }
 
-    fn render_row(&self, ix: usize, cx: &App) -> AnyElement {
+    fn render_row(&self, ix: usize, view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let Some(sid) = &self.session else {
             return div().into_any_element();
@@ -857,8 +1193,16 @@ impl AppView {
                 args,
                 status,
                 output,
+                call_id,
                 ..
             } => {
+                let diff = self.tool_diffs.get(&format!("{sid}:{call_id}")).cloned();
+                let diff_height = match item {
+                    Item::Tool { patch: Some(p), .. } => {
+                        (40. + p.lines().count() as f32 * 21.).min(260.)
+                    }
+                    _ => 0.,
+                };
                 let (icon, color) = match status {
                     ToolStatus::Running => (IconName::Loader, theme.muted_foreground),
                     ToolStatus::Done => (IconName::Check, theme.success),
@@ -896,7 +1240,15 @@ impl AppView {
                                         .child(args.clone()),
                                 ),
                         )
-                        .when(!preview.is_empty(), |el| {
+                        .when_some(diff.clone(), |el, d| {
+                            el.child(
+                                div()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .child(Diff::new(&d).h(px(diff_height)).w_full()),
+                            )
+                        })
+                        .when(diff.is_none() && !preview.is_empty(), |el| {
                             el.child(
                                 div()
                                     .px_3()
@@ -912,6 +1264,108 @@ impl AppView {
                         }),
                 )
                 .into_any_element()
+            }
+            Item::Prompt {
+                id,
+                method,
+                title,
+                message,
+                options,
+                answer,
+            } => {
+                let mut card = v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.warning)
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title.clone()))
+                    .when_some(message.clone(), |el, m| el.child(div().text_sm().child(m)));
+                if let Some(a) = answer {
+                    card = card.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("You answered: {a}")),
+                    );
+                } else {
+                    let mut buttons = h_flex().gap_2().flex_wrap();
+                    let answer_with =
+                        |label: String, response: serde_json::Value, bid: String, primary: bool| {
+                            let view = view.clone();
+                            let pid = id.clone();
+                            let shown = label.clone();
+                            let b = Button::new(SharedString::from(bid)).small().label(label);
+                            let b = if primary { b.primary() } else { b };
+                            b.on_click(move |_, _, cx| {
+                                let (pid, response, shown) =
+                                    (pid.clone(), response.clone(), shown.clone());
+                                let _ = view
+                                    .update(cx, |v, cx| v.answer_prompt(pid, response, shown, cx));
+                            })
+                        };
+                    match method.as_str() {
+                        "confirm" => {
+                            buttons = buttons
+                                .child(answer_with(
+                                    "Yes".into(),
+                                    json!({"confirmed": true}),
+                                    format!("{id}-yes"),
+                                    true,
+                                ))
+                                .child(answer_with(
+                                    "No".into(),
+                                    json!({"confirmed": false}),
+                                    format!("{id}-no"),
+                                    false,
+                                ));
+                        }
+                        "select" => {
+                            for (n, o) in options.iter().enumerate() {
+                                buttons = buttons.child(answer_with(
+                                    o.clone(),
+                                    json!({"value": o}),
+                                    format!("{id}-{n}"),
+                                    n == 0,
+                                ));
+                            }
+                        }
+                        _ => {
+                            if let Some(input) = self.prompt_inputs.get(id) {
+                                card = card.child(Input::new(input));
+                                let view = view.clone();
+                                let pid = id.clone();
+                                let input = input.clone();
+                                buttons = buttons.child(
+                                    Button::new(SharedString::from(format!("{id}-send")))
+                                        .small()
+                                        .primary()
+                                        .label("Answer")
+                                        .on_click(move |_, _, cx| {
+                                            let text = input.read(cx).value().to_string();
+                                            let pid = pid.clone();
+                                            let _ = view.update(cx, |v, cx| {
+                                                v.answer_prompt(
+                                                    pid,
+                                                    json!({"value": text.clone()}),
+                                                    text,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                );
+                            }
+                        }
+                    }
+                    buttons = buttons.child(answer_with(
+                        "Cancel".into(),
+                        json!({"cancelled": true}),
+                        format!("{id}-cancel"),
+                        false,
+                    ));
+                    card = card.child(buttons);
+                }
+                row.child(card).into_any_element()
             }
             Item::Notice { text } => row
                 .child(
@@ -946,6 +1400,7 @@ impl AppView {
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(160.))
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(
@@ -967,8 +1422,75 @@ impl AppView {
                         .gap_1()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(Icon::new(IconName::GitBranch).xsmall())
-                        .child(b),
+                        .min_w_0()
+                        .child(div().truncate().child(b)),
+                )
+            })
+            .when_some(
+                self.session
+                    .as_ref()
+                    .and_then(|s| self.session_model.get(s))
+                    .cloned(),
+                |el, (model, thinking)| {
+                    let models = self.models.clone();
+                    let view = cx.entity().downgrade();
+                    let view2 = view.clone();
+                    el.child(
+                        Button::new("model")
+                            .small()
+                            .ghost()
+                            .label(model.rsplit('/').next().unwrap_or(&model).to_string())
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for m in &models {
+                                    let view = view.clone();
+                                    let pick = m.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(m.clone())
+                                            .checked(*m == model)
+                                            .on_click(move |_, _, cx| {
+                                                let pick = pick.clone();
+                                                let _ =
+                                                    view.update(cx, |v, cx| v.set_model(pick, cx));
+                                            }),
+                                    );
+                                }
+                                menu.max_h(px(420.)).scrollable(true)
+                            }),
+                    )
+                    .child(
+                        Button::new("thinking")
+                            .small()
+                            .ghost()
+                            .label(if thinking.is_empty() {
+                                "thinking".to_string()
+                            } else {
+                                format!("thinking: {thinking}")
+                            })
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for level in ["off", "minimal", "low", "medium", "high", "xhigh"] {
+                                    let view = view2.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(level)
+                                            .checked(thinking == level)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = view
+                                                    .update(cx, |v, cx| v.set_thinking(level, cx));
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    )
+                },
+            )
+            .when(summary.as_ref().is_some_and(|s| s.branch.is_some()), |el| {
+                el.child(
+                    Button::new("changes")
+                        .small()
+                        .label("Changes")
+                        .icon(IconName::FileText)
+                        .loading(self.finishing)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_changes(window, cx))),
                 )
             })
             .when(running, |el| {
@@ -988,7 +1510,7 @@ impl AppView {
                 self.scroller.clone(),
                 move |ix, _window, cx| {
                     view.upgrade()
-                        .map(|v| v.read(cx).render_row(ix, cx))
+                        .map(|v| v.read(cx).render_row(ix, &view, cx))
                         .unwrap_or_else(|| div().into_any_element())
                 },
             )
@@ -1032,7 +1554,7 @@ impl AppView {
                         .gap_2()
                         .text_sm()
                         .text_color(if err { theme.danger } else { theme.success })
-                        .child(div().flex_1().child(text))
+                        .child(div().flex_1().min_w_0().whitespace_normal().child(text))
                         .child(
                             Button::new("dismiss")
                                 .ghost()
@@ -1049,6 +1571,50 @@ impl AppView {
                 el.child(div().text_sm().text_color(theme.warning).child(
                     "This host is offline. Messages will fail until pi --rc is running again.",
                 ))
+            })
+            .when_some(self.pending_trust.clone(), |el, (text, question)| {
+                let project = self.project.clone().unwrap_or_default();
+                let (t1, p1, t2, p2) = (text.clone(), project.clone(), text, project);
+                el.child(
+                    v_flex()
+                        .gap_2()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.warning)
+                        .child(div().text_sm().child(question))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("trust-yes")
+                                        .small()
+                                        .primary()
+                                        .label("Load them")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_session(
+                                                p1.clone(),
+                                                t1.clone(),
+                                                Some(true),
+                                                cx,
+                                            )
+                                        })),
+                                )
+                                .child(
+                                    Button::new("trust-no")
+                                        .small()
+                                        .label("Ignore them")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.start_session(
+                                                p2.clone(),
+                                                t2.clone(),
+                                                Some(false),
+                                                cx,
+                                            )
+                                        })),
+                                ),
+                        ),
+                )
             })
             .child(Textarea::new(&self.prompt))
             .child(
@@ -1097,7 +1663,12 @@ impl AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for id in std::mem::take(&mut self.pending_inputs) {
+            self.prompt_inputs.entry(id).or_insert_with(|| {
+                cx.new(|cx| InputState::new(window, cx).placeholder("Your answer"))
+            });
+        }
         let theme = cx.theme().clone();
         let root = div()
             .size_full()
@@ -1124,4 +1695,96 @@ pub fn device_name() -> String {
         .or_else(|| std::env::var("COMPUTERNAME").ok())
         .unwrap_or_else(|| "this computer".into());
     format!("Pi Desktop on {host}")
+}
+
+/// The branch diff with the ways to finish a session's work.
+fn open_changes_sheet(
+    view: Entity<AppView>,
+    sid: String,
+    diff: SessionDiff,
+    state: Entity<DiffState>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let summary = format!(
+        "{} → {} · {} files, +{} −{}{}{}",
+        diff.branch,
+        diff.base,
+        diff.files,
+        diff.additions,
+        diff.deletions,
+        if diff.commits > 0 {
+            format!(" · {} commits", diff.commits)
+        } else {
+            String::new()
+        },
+        if diff.dirty {
+            " · uncommitted changes"
+        } else {
+            ""
+        },
+    );
+    let empty = diff.files == 0;
+    window.open_sheet_at(gpui_kit::base::Placement::Right, cx, move |sheet, _, cx| {
+        let theme = cx.theme();
+        let act = |id: &'static str, label: &'static str, action: FinishAction| {
+            let view = view.clone();
+            let sid = sid.clone();
+            Button::new(id)
+                .small()
+                .label(label)
+                .on_click(move |_, window, cx| {
+                    let sid = sid.clone();
+                    view.update(cx, |v, cx| v.finish(sid, action, window, cx));
+                })
+        };
+        sheet.title("Changes").size(px(760.)).child(
+            v_flex()
+                .size_full()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(summary.clone()),
+                )
+                .child(if empty {
+                    div().text_sm().child("No changes yet.").into_any_element()
+                } else {
+                    Diff::new(&state).flex_1().w_full().into_any_element()
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            act(
+                                "finish-discard",
+                                if empty { "Remove worktree" } else { "Discard" },
+                                FinishAction::Discard,
+                            )
+                            .danger(),
+                        )
+                        .when(!empty, |el| {
+                            el.child(act("finish-push", "Commit and push", FinishAction::Push))
+                                .child(
+                                    act("finish-merge", "Commit and merge", FinishAction::Merge)
+                                        .primary(),
+                                )
+                        }),
+                ),
+        )
+    });
+}
+
+/// Tell the desktop that a session in the background finished.
+fn notify_settled(title: &str) {
+    let title = title.to_string();
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new()
+            .appname("Pi Desktop")
+            .summary("pi is done")
+            .body(&title)
+            .show();
+    });
 }

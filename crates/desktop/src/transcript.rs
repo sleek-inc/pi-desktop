@@ -34,6 +34,18 @@ pub enum Item {
         args: String,
         status: ToolStatus,
         output: String,
+        /// Unified patch from an edit or write, when the tool reported one.
+        patch: Option<String>,
+    },
+    /// An extension asks the user something (select, confirm, input, editor).
+    Prompt {
+        id: String,
+        method: String,
+        title: String,
+        message: Option<String>,
+        options: Vec<String>,
+        /// What the user answered here, if anything.
+        answer: Option<String>,
     },
     Notice {
         text: String,
@@ -52,6 +64,7 @@ impl Item {
                 .join("\n\n"),
             Item::User { text } | Item::Notice { text } => text.clone(),
             Item::Tool { output, .. } => output.clone(),
+            Item::Prompt { title, .. } => title.clone(),
         }
     }
 
@@ -248,6 +261,7 @@ impl Transcript {
                     args: summarize_args(&record["args"]),
                     status: ToolStatus::Running,
                     output: String::new(),
+                    patch: None,
                 })
             }
             "tool_execution_update" | "tool_execution_end" => {
@@ -255,13 +269,23 @@ impl Transcript {
                 let Some(&i) = self.tools.get(call_id) else {
                     return Change::None;
                 };
-                let Some(Item::Tool { status, output, .. }) = self.items.get_mut(i) else {
+                let Some(Item::Tool {
+                    status,
+                    output,
+                    patch,
+                    ..
+                }) = self.items.get_mut(i)
+                else {
                     return Change::None;
                 };
                 if ty == "tool_execution_update" {
                     *output = tail(content_text(&record["partialResult"]["content"]));
                 } else {
                     *output = tail(content_text(&record["result"]["content"]));
+                    *patch = record["result"]["details"]["patch"]
+                        .as_str()
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string);
                     *status = if record["isError"].as_bool() == Some(true) {
                         ToolStatus::Failed
                     } else {
@@ -284,6 +308,40 @@ impl Transcript {
                     _ => Change::None,
                 }
             }
+            "rc_setup" => match record["status"].as_str().unwrap_or("") {
+                "start" => {
+                    self.tools.insert("rc-setup".into(), self.items.len());
+                    self.push(Item::Tool {
+                        call_id: "rc-setup".into(),
+                        name: "setup".into(),
+                        args: clip(record["command"].as_str().unwrap_or("")),
+                        status: ToolStatus::Running,
+                        output: String::new(),
+                        patch: None,
+                    })
+                }
+                status => {
+                    let Some(&i) = self.tools.get("rc-setup") else {
+                        return Change::None;
+                    };
+                    let Some(Item::Tool {
+                        status: st, output, ..
+                    }) = self.items.get_mut(i)
+                    else {
+                        return Change::None;
+                    };
+                    match status {
+                        "output" => {
+                            output.push_str(record["line"].as_str().unwrap_or(""));
+                            output.push('\n');
+                            *output = tail(std::mem::take(output));
+                        }
+                        "done" => *st = ToolStatus::Done,
+                        _ => *st = ToolStatus::Failed,
+                    }
+                    Change::Updated(i)
+                }
+            },
             "auto_retry_start" => self.push(Item::Notice {
                 text: "Retrying after a provider error…".into(),
             }),
@@ -296,19 +354,41 @@ impl Transcript {
                     "notify" => self.push(Item::Notice {
                         text: record["message"].as_str().unwrap_or("").to_string(),
                     }),
-                    "select" | "confirm" | "input" | "editor" => self.push(Item::Notice {
-                        text: format!(
-                            "An extension asked: {}",
-                            record["title"]
-                                .as_str()
-                                .unwrap_or(record["message"].as_str().unwrap_or(""))
-                        ),
+                    "select" | "confirm" | "input" | "editor" => self.push(Item::Prompt {
+                        id: record["id"].as_str().unwrap_or("").to_string(),
+                        method: method.to_string(),
+                        title: record["title"]
+                            .as_str()
+                            .unwrap_or("An extension asks")
+                            .to_string(),
+                        message: record["message"].as_str().map(str::to_string),
+                        options: record["options"]
+                            .as_array()
+                            .map(|o| {
+                                o.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        answer: None,
                     }),
                     _ => Change::None,
                 }
             }
             _ => Change::None,
         }
+    }
+
+    /// Record the user's answer to an extension prompt.
+    pub fn answer(&mut self, id: &str, text: String) -> Option<usize> {
+        let i = self
+            .items
+            .iter()
+            .position(|it| matches!(it, Item::Prompt { id: x, .. } if x == id))?;
+        if let Item::Prompt { answer, .. } = &mut self.items[i] {
+            *answer = Some(text);
+        }
+        Some(i)
     }
 
     fn push(&mut self, item: Item) -> Change {
@@ -420,6 +500,17 @@ mod tests {
         );
         assert_eq!(t.state.as_deref(), Some("crashed"));
         assert!(matches!(&t.items[1], Item::Notice { text } if text.contains("exit 1")));
+    }
+
+    #[test]
+    fn extension_prompts() {
+        let mut t = Transcript::default();
+        t.apply(1, &json!({"type": "extension_ui_request", "id": "q1", "method": "select", "title": "Allow?", "options": ["Allow", "Block"]}));
+        assert!(
+            matches!(&t.items[0], Item::Prompt { options, answer: None, .. } if options.len() == 2)
+        );
+        assert_eq!(t.answer("q1", "Allow".into()), Some(0));
+        assert!(matches!(&t.items[0], Item::Prompt { answer: Some(a), .. } if a == "Allow"));
     }
 
     #[test]

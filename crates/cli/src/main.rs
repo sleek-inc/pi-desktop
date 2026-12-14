@@ -55,6 +55,13 @@ enum Base {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum Finish {
+    Merge,
+    Push,
+    Discard,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum Close {
     Keep,
     Remove,
@@ -90,6 +97,9 @@ enum Cmd {
         /// Return once started instead of streaming.
         #[arg(long)]
         detach: bool,
+        /// Load (true) or ignore (false) the project's own .pi settings.
+        #[arg(long)]
+        trust: Option<bool>,
     },
     /// Send a prompt to a session and stream until pi settles.
     Send {
@@ -114,6 +124,17 @@ enum Cmd {
         session: String,
         #[arg(long, value_enum, default_value = "keep")]
         action: Close,
+    },
+    /// Show a session's branch against its base as a patch.
+    Diff { session: String },
+    /// Finish a session: commit and merge into the base, commit and push, or discard.
+    Finish {
+        session: String,
+        #[arg(value_enum)]
+        action: Finish,
+        /// Commit message for uncommitted changes.
+        #[arg(long, short)]
+        message: Option<String>,
     },
     /// Send any pi RPC command, given as JSON.
     Rpc { session: String, command: String },
@@ -253,6 +274,7 @@ async fn main() -> Result<()> {
             base,
             model,
             detach,
+            trust,
         } => {
             let pid = c.project_id(&host, &project).await?;
             let req = AppRequest::StartSession {
@@ -264,6 +286,7 @@ async fn main() -> Result<()> {
                     Base::Head => BaseChoice::Head,
                 }),
                 model,
+                trust,
             };
             let s: SessionSummary = c.call_as(&host, &req).await?;
             eprintln!(
@@ -339,6 +362,49 @@ async fn main() -> Result<()> {
                 )
                 .await?,
             );
+        }
+        Cmd::Diff { session } => {
+            let s = c.find_session(&host, &session).await?;
+            let d: pi_protocol::app::SessionDiff = c
+                .call_as(&host, &AppRequest::GetDiff { session_id: s.id })
+                .await?;
+            eprintln!(
+                "{} -> {}: {} files, +{} -{}{}{}",
+                d.branch,
+                d.base,
+                d.files,
+                d.additions,
+                d.deletions,
+                if d.dirty { ", uncommitted changes" } else { "" },
+                if d.truncated { ", cut at 2 MB" } else { "" }
+            );
+            print!("{}", d.patch);
+        }
+        Cmd::Finish {
+            session,
+            action,
+            message,
+        } => {
+            let s = c.find_session(&host, &session).await?;
+            let action = match action {
+                Finish::Merge => pi_protocol::app::FinishAction::Merge,
+                Finish::Push => pi_protocol::app::FinishAction::Push,
+                Finish::Discard => pi_protocol::app::FinishAction::Discard,
+            };
+            let r: pi_protocol::app::FinishResult = c
+                .call_as(
+                    &host,
+                    &AppRequest::FinishSession {
+                        session_id: s.id,
+                        action,
+                        message,
+                    },
+                )
+                .await?;
+            println!("{}", r.summary);
+            if let Some(u) = r.url {
+                println!("open a pull request: {u}");
+            }
         }
         Cmd::Rpc { session, command } => {
             let s = c.find_session(&host, &session).await?;

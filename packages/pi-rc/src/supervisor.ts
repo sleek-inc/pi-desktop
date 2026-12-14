@@ -1,9 +1,15 @@
+import { spawn as spawnProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { type FSWatcher, watch } from "node:fs";
+import { existsSync, type FSWatcher, watch } from "node:fs";
 import { join } from "node:path";
 import { PiChild, type PiCommand, type PiRecord } from "./child.ts";
 import {
+  baseBranchName,
+  branchDiff,
+  commitAll,
   createWorktree,
+  mergeInto,
+  pushBranch,
   lockedWorktrees,
   lockWorktree,
   removeWorktree,
@@ -12,7 +18,16 @@ import {
   worktreeWork,
 } from "./git.ts";
 import { type Project, scanProjects, WORKTREES_DIR } from "./scan.ts";
-import { type HostIdentity, KeyStore, loadIdentity, type SessionRecord, SessionIndex } from "./state.ts";
+import {
+  type HostIdentity,
+  KeyStore,
+  loadIdentity,
+  loadRootConfig,
+  type RootConfig,
+  type SessionRecord,
+  SessionIndex,
+  TrustStore,
+} from "./state.ts";
 import {
   type AppRequest,
   type AppResult,
@@ -48,6 +63,8 @@ export interface SupervisorOptions {
   /** Past sessions pi stored for a folder. */
   history?: (cwd: string) => Promise<PastSession[]>;
   log?: (msg: string) => void;
+  /** Stop pi processes idle this many minutes (0 keeps them). Defaults to the root config, then 30. */
+  idleMinutes?: number;
 }
 
 /** Where session events and host updates go: the relay link. */
@@ -68,6 +85,11 @@ interface Live {
 }
 
 const RECENT_PER_SESSION = 2000;
+
+/** A project with its own `.pi` folder: settings pi only loads when trusted. */
+function hasPiSettings(dir: string): boolean {
+  return existsSync(join(dir, ".pi"));
+}
 const LOCK_PREFIX = "pi-rc session ";
 
 export class Supervisor {
@@ -84,6 +106,9 @@ export class Supervisor {
   private listeners = new Set<() => void>();
   private watcher: FSWatcher | undefined;
   private rescanTimer: NodeJS.Timeout | undefined;
+  private reaper: NodeJS.Timeout | undefined;
+  private trust: TrustStore;
+  private config: RootConfig;
   /** Short activity log for the status screen. */
   readonly activity: string[] = [];
 
@@ -95,6 +120,8 @@ export class Supervisor {
     this.identity = loadIdentity(opts.root);
     this.keys = new KeyStore(opts.root);
     this.index = new SessionIndex(opts.root);
+    this.trust = new TrustStore(opts.root);
+    this.config = loadRootConfig(opts.root);
   }
 
   async init(): Promise<void> {
@@ -103,6 +130,11 @@ export class Supervisor {
       this.live.set(rec.id, { rec, state: "stopped", recent: [] });
     }
     await this.releaseStaleLocks();
+    const idle = this.opts.idleMinutes ?? this.config.idleMinutes ?? 30;
+    if (idle > 0) {
+      this.reaper = setInterval(() => void this.reapIdle(idle * 60_000), 60_000);
+      this.reaper.unref?.();
+    }
     try {
       this.watcher = watch(this.root, () => {
         clearTimeout(this.rescanTimer);
@@ -263,6 +295,11 @@ export class Supervisor {
     if (l.rec.name) args.push("--name", l.rec.name);
     const m = model ?? this.opts.model;
     if (m) args.push("--model", m);
+    const project = this.project(l.rec.projectId);
+    if (hasPiSettings(project.dir)) {
+      // RPC children can't show pi's trust prompt; the app asked instead.
+      args.push(this.trust.get(project.id) ? "--approve" : "--no-approve");
+    }
     l.stopping = false;
     const child = new PiChild({
       pi: this.opts.pi,
@@ -380,6 +417,10 @@ export class Supervisor {
       case "stop_session":
         await this.stopSession(this.session(req.session_id));
         return this.summary(this.session(req.session_id));
+      case "get_diff":
+        return this.getDiff(this.session(req.session_id));
+      case "finish_session":
+        return this.finishSession(this.session(req.session_id), req.action, req.message);
       case "close_session":
         return this.closeSession(req.session_id, req.action ?? "keep");
     }
@@ -433,6 +474,14 @@ export class Supervisor {
     if (this.running >= this.capacity) {
       throw new Error(`at capacity: ${this.capacity} sessions are running`);
     }
+    if (hasPiSettings(project.dir)) {
+      if (req.trust !== undefined) this.trust.set(project.id, req.trust);
+      else if (this.trust.get(project.id) === undefined) {
+        throw new Error(
+          `needs_trust: ${project.name} has its own .pi settings (extensions, prompts, skills). Load them for sessions in this project?`,
+        );
+      }
+    }
     const id = randomUUID();
     const now = Date.now();
     const rec: SessionRecord = {
@@ -463,6 +512,8 @@ export class Supervisor {
     const l: Live = { rec, state: "stopped", recent: [] };
     this.live.set(id, l);
     try {
+      const setup = this.config.setup?.[project.name];
+      if (setup && rec.worktree) await this.runSetup(l, setup);
       const child = await this.ensureRunning(l, req.model);
       this.note(`${this.label(l)} started`);
       if (req.prompt) {
@@ -509,7 +560,84 @@ export class Supervisor {
     return { removed: true };
   }
 
+  /** Run a project's setup command in a fresh worktree, logging its output. */
+  private runSetup(l: Live, command: string): Promise<void> {
+    this.emit(l, { type: "rc_setup", status: "start", command });
+    this.note(`${this.label(l)}: running setup: ${command}`);
+    return new Promise((resolve, reject) => {
+      const child = spawnProcess(command, { cwd: l.rec.cwd, shell: true, stdio: ["ignore", "pipe", "pipe"] });
+      let buf = "";
+      const flush = (all: boolean) => {
+        const lines = buf.split("\n");
+        buf = all ? "" : lines.pop()!;
+        for (const line of lines) if (line) this.emit(l, { type: "rc_setup", status: "output", line: line.slice(0, 2000) });
+      };
+      const onData = (d: Buffer) => {
+        buf += d.toString("utf8");
+        flush(false);
+      };
+      child.stdout.on("data", onData);
+      child.stderr.on("data", onData);
+      child.on("error", (e) => reject(e));
+      child.on("close", (code) => {
+        flush(true);
+        this.emit(l, { type: "rc_setup", status: code === 0 ? "done" : "failed", code });
+        if (code === 0) resolve();
+        else reject(new Error(`setup command exited with ${code}: ${command}`));
+      });
+    });
+  }
+
+  private async reapIdle(idleMs: number) {
+    const now = Date.now();
+    for (const l of this.live.values()) {
+      if (l.child && !l.child.exited && l.state === "idle" && now - l.rec.modified > idleMs) {
+        await this.stopSession(l);
+        this.note(`${this.label(l)} stopped after ${Math.round(idleMs / 60000)} idle minutes`);
+      }
+    }
+  }
+
+  private async getDiff(l: Live) {
+    const wt = l.rec.worktree;
+    if (!wt) throw new Error("this project isn't a git repository, so its sessions have no branch to compare");
+    const d = await branchDiff(wt.path, wt.baseSha);
+    return { ...d, branch: wt.branch, base: wt.base };
+  }
+
+  private title(l: Live): string {
+    return (l.rec.name ?? l.rec.firstMessage ?? `session ${l.rec.id.slice(0, 8)}`).replace(/\s+/g, " ").slice(0, 72);
+  }
+
+  private async finishSession(l: Live, action: "merge" | "push" | "discard", message?: string) {
+    const wt = l.rec.worktree;
+    if (!wt) throw new Error("this project isn't a git repository, so there is no branch to finish");
+    if (action === "discard") {
+      await this.closeSession(l.rec.id, "discard");
+      return { summary: `Discarded ${wt.branch} and its worktree.` };
+    }
+    if (l.state === "running") throw new Error("pi is still working; stop it or wait until it's done");
+    const committed = await commitAll(wt.path, message?.trim() || `pi: ${this.title(l)}`);
+    if (action === "push") {
+      const url = await pushBranch(wt.path, wt.branch, wt.base);
+      this.note(`${this.label(l)}: pushed ${wt.branch}`);
+      return {
+        summary: `${committed ? "Committed the remaining changes and pushed" : "Pushed"} ${wt.branch}.`,
+        ...(url ? { url } : {}),
+      };
+    }
+    const into = baseBranchName(wt.base);
+    const repo = this.repoOf(l);
+    await this.stopSession(l);
+    const merged = await mergeInto(repo, wt.branch, into);
+    await this.closeSession(l.rec.id, "discard");
+    return {
+      summary: `Merged ${wt.branch} into ${merged} in the project's checkout and removed the worktree. Nothing was pushed.`,
+    };
+  }
+
   async stopAll(): Promise<void> {
+    clearInterval(this.reaper);
     this.watcher?.close();
     clearTimeout(this.rescanTimer);
     await Promise.all(

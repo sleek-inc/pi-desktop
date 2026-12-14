@@ -184,6 +184,45 @@ describe("supervisor", () => {
     assert.doesNotMatch(sh(join(root, "api"), "branch"), /pi\/parser-tests/);
   });
 
+  it("diffs a session's branch, pushes it, and merges it", async () => {
+    const r = await sup.handle({ op: "start_session", project_id: project("api").id, name: "Feature", prompt: "write a file" });
+    assert.equal(r.ok, true, r.error);
+    const s = r.data as SessionSummary;
+    const wt = join(root, ".pi-worktrees", "api", "feature");
+    await waitFor(() => existsSync(join(wt, "fake-output.txt")));
+    await waitFor(() => sup.sessions().find((x) => x.id === s.id)?.state === "idle");
+    writeFileSync(join(wt, "README.md"), "hi\nmore\n");
+
+    const d = await sup.handle({ op: "get_diff", session_id: s.id });
+    assert.equal(d.ok, true, d.error);
+    const diff = d.data as { patch: string; files: number; additions: number; dirty: boolean; branch: string };
+    assert.equal(diff.branch, "pi/feature");
+    assert.equal(diff.dirty, true);
+    assert.equal(diff.files, 2);
+    assert.match(diff.patch, /\+more/);
+    assert.match(diff.patch, /fake-output\.txt/);
+
+    const pushed = await sup.handle({ op: "finish_session", session_id: s.id, action: "push", message: "Add feature" });
+    assert.equal(pushed.ok, true, pushed.error);
+    assert.match(sh(root + "/api.git-origin", "branch"), /pi\/feature/);
+    assert.match(sh(wt, "log", "-1", "--format=%s"), /Add feature/);
+
+    const merged = await sup.handle({ op: "finish_session", session_id: s.id, action: "merge" });
+    assert.equal(merged.ok, true, merged.error);
+    assert.match(sh(join(root, "api"), "log", "-1", "--format=%s"), /Merge branch 'pi\/feature'/);
+    assert.ok(!existsSync(wt));
+  });
+
+  it("asks before loading a project's own .pi settings", async () => {
+    mkdirSync(join(root, "notes", ".pi"), { recursive: true });
+    await sup.handle({ op: "stop_session", session_id: sup.sessions().find((x) => x.project_id === project("notes").id)!.id });
+    const r = await sup.handle({ op: "start_session", project_id: project("notes").id });
+    assert.equal(r.ok, false);
+    assert.match(r.error!, /^needs_trust/);
+    const ok = await sup.handle({ op: "start_session", project_id: project("notes").id, trust: false });
+    assert.equal(ok.ok, true, ok.error);
+  });
+
   it("continues seq numbering from the relay's heads", () => {
     const notes = sup.sessions().find((s) => s.project_id === project("notes").id)!;
     const missing = sup.reconcile({ [notes.id]: 1000 });

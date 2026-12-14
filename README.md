@@ -74,6 +74,27 @@ starts a new one in its own worktree. Enter sends; while pi works, Send queues
 a follow-up and Steer interrupts with new guidance; Stop aborts the run. Linux
 builds need the usual GPUI libraries (xkbcommon, wayland, vulkan, fontconfig).
 
+**Finishing work.** The Changes button (or `pdctl diff` / `pdctl finish`)
+shows the session's branch against its base, including uncommitted and new
+files, and offers three ways out: *Commit and merge* into the project's
+checkout of the base branch (it must be on that branch and clean; nothing is
+pushed), *Commit and push* the branch with a link to open a pull request on
+GitHub, or *Discard* the worktree and branch.
+
+**Other parity bits.** Model and thinking pickers for running sessions;
+extension questions (`select`, `confirm`, `input`) answered from the app;
+edit tool cards show their patch; a desktop notification when a session in
+the background finishes. A project with its own `.pi` folder asks once
+whether to load those settings, and the answer is remembered.
+
+**Host config.** An optional `<root>/.pi-rc.json` sets a setup command per
+project, run in each new worktree before pi starts (its output shows in the
+session), and how long idle pi processes live:
+
+```json
+{ "setup": { "web": "npm ci" }, "idleMinutes": 30 }
+```
+
 Inside a running pi chat, `/rc` switches the terminal into server mode for
 its folder; `q` goes back to the chat.
 
@@ -147,7 +168,7 @@ node packages/pi-rc/scripts/seal-vectors.ts && cargo test -p pi-seal
 - **M0** Supervisor spike: status screen, folder scan, a worktree per session, pi RPC children, local relay, CLI client. *(done)*
 - **M1** Relay on MongoDB, pairing with key commitment, end-to-end sealing, docker compose. *(done)*
 - **M2** GPUI desktop app: hosts, projects, sessions, streaming transcript, prompt, stop and steer. *(done)*
-- **M3** Parity: tool cards, diffs and finish actions, pickers, trust prompts, notifications, forks, idle reaping.
+- **M3** Parity: tool cards, diffs and finish actions, pickers, trust prompts, notifications, idle reaping. *(done; forks still to come)*
 - **M4** Signed installers, hosted relay with accounts, worktrees from pull requests.
 
 ## License

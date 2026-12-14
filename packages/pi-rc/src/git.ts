@@ -190,3 +190,91 @@ export async function lockedWorktrees(repo: string): Promise<{ path: string; rea
   }
   return result;
 }
+
+const MAX_PATCH = 2 * 1024 * 1024;
+
+export interface BranchDiff {
+  patch: string;
+  truncated: boolean;
+  files: number;
+  additions: number;
+  deletions: number;
+  dirty: boolean;
+  commits: number;
+}
+
+/**
+ * Everything the worktree changed since `baseSha`: commits, uncommitted edits
+ * and new untracked files, as one unified patch.
+ */
+export async function branchDiff(path: string, baseSha: string): Promise<BranchDiff> {
+  const work = await worktreeWork(path, baseSha);
+  let patch = await git(path, ["diff", "--no-color", "--no-ext-diff", "--find-renames", baseSha], 60_000);
+  let files = 0;
+  let additions = 0;
+  let deletions = 0;
+  for (const line of (await git(path, ["diff", "--numstat", baseSha])).split("\n").filter(Boolean)) {
+    const [a, d] = line.split("\t");
+    files += 1;
+    additions += Number(a) || 0;
+    deletions += Number(d) || 0;
+  }
+  const untracked = (await gitOk(path, ["ls-files", "--others", "--exclude-standard"]))?.split("\n").filter(Boolean) ?? [];
+  for (const file of untracked) {
+    if (patch.length > MAX_PATCH) break;
+    // --no-index exits 1 when files differ, which they always do here.
+    const r = await exec("git", ["diff", "--no-color", "--no-index", "--", "/dev/null", file], { cwd: path, env: GIT_ENV });
+    if (r.stdout) {
+      patch += (patch && !patch.endsWith("\n") ? "\n" : "") + r.stdout;
+      files += 1;
+      additions += r.stdout.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).length;
+    }
+  }
+  if (patch && !patch.endsWith("\n")) patch += "\n";
+  const truncated = patch.length > MAX_PATCH;
+  if (truncated) {
+    // Cut at a line end so the patch still parses as truncated hunks.
+    patch = patch.slice(0, patch.lastIndexOf("\n", MAX_PATCH) + 1);
+  }
+  return { patch, truncated, files, additions, deletions, dirty: work.dirty, commits: work.commits };
+}
+
+/** Commit everything in the worktree, if anything. Returns whether it committed. */
+export async function commitAll(path: string, message: string): Promise<boolean> {
+  const status = await git(path, ["status", "--porcelain"]);
+  if (!status) return false;
+  await git(path, ["add", "-A"]);
+  await git(path, ["commit", "--no-verify", "-m", message]);
+  return true;
+}
+
+/** `origin/main` -> `main`; `HEAD` stays `HEAD`. */
+export function baseBranchName(base: string, remote = "origin"): string {
+  return base.startsWith(`${remote}/`) ? base.slice(remote.length + 1) : base;
+}
+
+/** Merge `branch` into the project's checkout, which must be on `into` and clean. */
+export async function mergeInto(repo: string, branch: string, into: string): Promise<string> {
+  const current = await git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (into !== "HEAD" && current !== into) {
+    throw new GitError(`the project's checkout is on ${current}, not ${into}; switch it to ${into} first`);
+  }
+  const dirty = await git(repo, ["status", "--porcelain", "--untracked-files=no"]);
+  if (dirty) throw new GitError("the project's checkout has uncommitted changes; commit or stash them first");
+  try {
+    await git(repo, ["merge", "--no-ff", "--no-edit", branch]);
+  } catch (e) {
+    await gitOk(repo, ["merge", "--abort"]);
+    throw new GitError(`merge failed, nothing changed: ${e instanceof Error ? e.message : e}`);
+  }
+  return current;
+}
+
+/** Push a branch; returns a GitHub compare URL when the remote is on GitHub. */
+export async function pushBranch(path: string, branch: string, base: string): Promise<string | undefined> {
+  await git(path, ["push", "-u", "origin", branch], 120_000);
+  const url = await gitOk(path, ["remote", "get-url", "origin"]);
+  const m = url && /github\.com[:/]([^/]+)\/(.+?)(\.git)?$/.exec(url);
+  if (!m) return undefined;
+  return `https://github.com/${m[1]}/${m[2]}/compare/${encodeURIComponent(baseBranchName(base))}...${encodeURIComponent(branch)}?expand=1`;
+}

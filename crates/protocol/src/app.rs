@@ -57,6 +57,12 @@ pub enum AppRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         model: Option<String>,
+        /// Answer to the trust question for a project with its own `.pi`
+        /// settings: load them (`true`) or ignore them (`false`). Remembered
+        /// per project. Without it the host asks with a `needs_trust` error.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        trust: Option<bool>,
     },
     /// Start pi again for a session that is not running.
     ResumeSession {
@@ -78,12 +84,68 @@ pub enum AppRequest {
     StopSession {
         session_id: String,
     },
+    /// The session's branch against its base: committed and uncommitted
+    /// changes as one unified patch.
+    GetDiff {
+        session_id: String,
+    },
+    /// Finish a session's work: merge it into the base branch, push the
+    /// branch for a pull request, or throw it away.
+    FinishSession {
+        session_id: String,
+        action: FinishAction,
+        /// Commit message for uncommitted changes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        message: Option<String>,
+    },
     CloseSession {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         action: Option<CloseAction>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum FinishAction {
+    /// Commit what's left, then merge the branch into the project's checkout
+    /// of the base branch. The checkout must be on that branch and clean.
+    Merge,
+    /// Commit what's left and push the branch, for a pull request.
+    Push,
+    /// Stop pi, remove the worktree and delete the branch.
+    Discard,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionDiff {
+    pub patch: String,
+    /// The patch was cut at the size limit.
+    pub truncated: bool,
+    pub files: u32,
+    pub additions: u32,
+    pub deletions: u32,
+    /// Uncommitted changes are part of the patch.
+    pub dirty: bool,
+    /// Commits on the branch since its base.
+    pub commits: u32,
+    pub branch: String,
+    pub base: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FinishResult {
+    /// What happened, in a sentence.
+    pub summary: String,
+    /// Where to open a pull request, when the remote is on GitHub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub url: Option<String>,
 }
 
 /// The body of every [`crate::Response`].
@@ -208,7 +270,8 @@ mod tests {
                 name: None,
                 prompt: Some("hi".into()),
                 base: None,
-                model: None
+                model: None,
+                trust: None,
             }
         );
     }

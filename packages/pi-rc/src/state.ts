@@ -170,6 +170,38 @@ export class KeyStore {
   }
 }
 
+/** Per-project answers to "load this project's own .pi settings?". */
+export class TrustStore {
+  private path: string;
+  private data: Record<string, boolean>;
+
+  constructor(root: string) {
+    this.path = join(stateDir(root), "trust.json");
+    this.data = readJson<Record<string, boolean>>(this.path) ?? {};
+  }
+
+  get(projectId: string): boolean | undefined {
+    return this.data[projectId];
+  }
+
+  set(projectId: string, trusted: boolean): void {
+    this.data[projectId] = trusted;
+    writeJsonAtomic(this.path, this.data);
+  }
+}
+
+/** Optional `<root>/.pi-rc.json`, written by the user. */
+export interface RootConfig {
+  /** Shell command run in each new worktree of a project before pi starts, by project name. */
+  setup?: Record<string, string>;
+  /** Stop pi processes idle this long; 0 keeps them. Default 30. */
+  idleMinutes?: number;
+}
+
+export function loadRootConfig(root: string): RootConfig {
+  return readJson<RootConfig>(join(root, ".pi-rc.json")) ?? {};
+}
+
 /** Local index of sessions this supervisor started: session, project, worktree, seq. */
 export class SessionIndex {
   private path: string;

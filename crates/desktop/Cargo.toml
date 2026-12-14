@@ -15,6 +15,7 @@ serde_json.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 gpui-kit = "1"
+notify-rust = "4.19.0"
 
 [features]
 # Lets scripts drive the app and take screenshots (debug builds).
