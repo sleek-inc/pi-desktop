@@ -5,6 +5,8 @@
 //! * [`Conn`]: one WebSocket to the relay. Pairs with hosts, seals requests
 //!   with the host key, opens responses, host updates and session events.
 
+pub mod live;
+
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use pi_protocol::app::{AppRequest, AppResult, HostUpdate, ProjectInfo, SessionSummary};

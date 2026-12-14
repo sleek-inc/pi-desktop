@@ -31,7 +31,7 @@ or project names.
 | `crates/client` | Client library: identity, pairing, sealed requests and streams |
 | `crates/cli` | `pdctl`: command-line client |
 | `deploy` | Docker compose for a self-hosted relay |
-| `crates/desktop` | The desktop app (M2) |
+| `crates/desktop` | Pi Desktop, the GPUI app |
 | `packages/pi-rc` | `@sleek-inc/pi-rc`: the pi extension behind `pi --rc` and `/rc` |
 
 ## Try it locally
@@ -60,6 +60,19 @@ pi -e ~/path/to/pi-desktop/packages/pi-rc --rc
 ./target/debug/pdctl attach <session-id-prefix> --after 0
 ./target/debug/pdctl close <session-id-prefix> --action remove
 ```
+
+Or use the app instead of `pdctl`:
+
+```sh
+cargo run -p pi-desktop
+```
+
+It asks for the relay address and the pairing code once, then shows your
+hosts and their projects on the left, a project's sessions in the middle, and
+the selected session on the right. Writing a message with no session selected
+starts a new one in its own worktree. Enter sends; while pi works, Send queues
+a follow-up and Steer interrupts with new guidance; Stop aborts the run. Linux
+builds need the usual GPUI libraries (xkbcommon, wayland, vulkan, fontconfig).
 
 Inside a running pi chat, `/rc` switches the terminal into server mode for
 its folder; `q` goes back to the chat.
@@ -133,7 +146,7 @@ node packages/pi-rc/scripts/seal-vectors.ts && cargo test -p pi-seal
 
 - **M0** Supervisor spike: status screen, folder scan, a worktree per session, pi RPC children, local relay, CLI client. *(done)*
 - **M1** Relay on MongoDB, pairing with key commitment, end-to-end sealing, docker compose. *(done)*
-- **M2** GPUI desktop app: hosts, projects, sessions, streaming transcript, prompt, stop and steer.
+- **M2** GPUI desktop app: hosts, projects, sessions, streaming transcript, prompt, stop and steer. *(done)*
 - **M3** Parity: tool cards, diffs and finish actions, pickers, trust prompts, notifications, forks, idle reaping.
 - **M4** Signed installers, hosted relay with accounts, worktrees from pull requests.
 
