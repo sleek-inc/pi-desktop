@@ -1,0 +1,22 @@
+[package]
+name = "pi-desktop-cli"
+description = "Command-line client for pi-rc hosts through a relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "pdctl"
+path = "src/main.rs"
+
+[dependencies]
+pi-protocol.workspace = true
+tokio.workspace = true
+tokio-tungstenite = "0.30"
+futures-util.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+uuid.workspace = true

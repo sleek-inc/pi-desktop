@@ -1,0 +1,213 @@
+//! What travels inside a [`crate::Payload`]: requests a client makes of a
+//! host, the host's results, and host-wide updates. Session events carry pi's
+//! own RPC records (see pi's `docs/json.md`) or a [`SupervisorRecord`].
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// Where a new session's worktree branches from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BaseChoice {
+    /// The remote's default branch, fetched first.
+    #[default]
+    Default,
+    /// The project's current HEAD.
+    Head,
+}
+
+/// What to do with a session's worktree when it is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CloseAction {
+    /// Stop pi and unlock the worktree, keeping it for later.
+    #[default]
+    Keep,
+    /// Remove the worktree and its branch, only if it holds no work.
+    RemoveIfClean,
+    /// Remove the worktree and branch even if it has work.
+    Discard,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[ts(export)]
+pub enum AppRequest {
+    /// Host status: name, capacity, running sessions.
+    Status,
+    ListProjects,
+    ListSessions {
+        project_id: String,
+    },
+    StartSession {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        name: Option<String>,
+        /// Sent as the first prompt once pi is up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        prompt: Option<String>,
+        #[serde(default)]
+        base: BaseChoice,
+        /// `provider/model` passed to pi as `--model`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        model: Option<String>,
+    },
+    /// Start pi again for a session that is not running.
+    ResumeSession {
+        session_id: String,
+    },
+    /// Forward one pi RPC command (`docs/rpc-commands.md`) to the session's
+    /// pi process. Resumes the session first if it is not running.
+    Rpc {
+        session_id: String,
+        #[ts(type = "Record<string, unknown>")]
+        command: serde_json::Value,
+    },
+    /// Answer an `extension_ui_request` from the session.
+    UiResponse {
+        session_id: String,
+        #[ts(type = "Record<string, unknown>")]
+        response: serde_json::Value,
+    },
+    StopSession {
+        session_id: String,
+    },
+    CloseSession {
+        session_id: String,
+        #[serde(default)]
+        action: CloseAction,
+    },
+}
+
+/// The body of every [`crate::Response`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AppResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "unknown")]
+    pub data: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HostStatus {
+    pub host_id: String,
+    pub name: String,
+    pub root: String,
+    pub capacity: u32,
+    pub running: u32,
+    pub projects: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProjectInfo {
+    /// Opaque, stable id derived from the path relative to the root.
+    pub id: String,
+    /// Folder name, or `org/repo` for a two-level scan.
+    pub name: String,
+    pub git: bool,
+    pub running: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SessionState {
+    Starting,
+    /// pi is up and idle.
+    Idle,
+    /// An agent run is in progress.
+    Running,
+    /// No pi process; can be resumed.
+    Stopped,
+    /// pi exited unexpectedly; the next message restarts it.
+    Crashed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionSummary {
+    pub id: String,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub name: Option<String>,
+    pub state: SessionState,
+    /// Branch of the session's worktree; absent for non-git projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub base: Option<String>,
+    /// Milliseconds since the Unix epoch.
+    #[ts(type = "number")]
+    pub modified: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub first_message: Option<String>,
+    #[ts(type = "number")]
+    pub head_seq: u64,
+}
+
+/// Host-wide updates, the body of a [`crate::HostEvent`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[ts(export)]
+pub enum HostUpdate {
+    Projects { projects: Vec<ProjectInfo> },
+    Session { session: SessionSummary },
+}
+
+/// Session-log records written by the supervisor rather than pi. They share
+/// the log with pi's records and are told apart by `type`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[ts(export)]
+pub enum SupervisorRecord {
+    RcSessionState {
+        state: SessionState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        detail: Option<String>,
+    },
+    /// A command a client sent into the session, so every viewer sees prompts.
+    RcInput {
+        #[ts(type = "Record<string, unknown>")]
+        command: serde_json::Value,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn request_tags() {
+        let r: AppRequest = serde_json::from_value(json!({
+            "op": "start_session", "project_id": "p1", "prompt": "hi"
+        }))
+        .unwrap();
+        assert_eq!(
+            r,
+            AppRequest::StartSession {
+                project_id: "p1".into(),
+                name: None,
+                prompt: Some("hi".into()),
+                base: BaseChoice::Default,
+                model: None
+            }
+        );
+    }
+}

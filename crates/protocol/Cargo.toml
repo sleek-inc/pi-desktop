@@ -1,0 +1,13 @@
+[package]
+name = "pi-protocol"
+description = "Wire frames shared by the pi-rc host, the relay and clients"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }

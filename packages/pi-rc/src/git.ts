@@ -1,0 +1,192 @@
+import { cpSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { exec } from "./exec.ts";
+
+/** Git environment for every call: no prompts, no pager. */
+const GIT_ENV: NodeJS.ProcessEnv = {
+  ...process.env,
+  GIT_TERMINAL_PROMPT: "0",
+  GIT_PAGER: "cat",
+  // Like Claude Code, don't run the repo's LFS smudge filter when checking
+  // out a worktree; pi can fetch large files itself if it needs them.
+  GIT_LFS_SKIP_SMUDGE: "1",
+};
+
+export class GitError extends Error {}
+
+export async function git(cwd: string, args: string[], timeoutMs = 60_000): Promise<string> {
+  const r = await exec("git", args, { cwd, timeoutMs, env: GIT_ENV });
+  if (r.code !== 0) {
+    throw new GitError(`git ${args.join(" ")}: ${(r.stderr || r.stdout).trim()}`);
+  }
+  return r.stdout.trim();
+}
+
+async function gitOk(cwd: string, args: string[], timeoutMs = 60_000): Promise<string | undefined> {
+  try {
+    return await git(cwd, args, timeoutMs);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The ref a new session branches from.
+ *
+ * `default`: fetch the remote, then use its default branch (`origin/main`).
+ * Falls back to HEAD when there is no remote or the fetch fails, so offline
+ * work still starts. `head`: the project's current HEAD.
+ */
+export async function resolveBase(repo: string, choice: "default" | "head"): Promise<string> {
+  if (choice === "default") {
+    const remote = (await gitOk(repo, ["remote"]))?.split("\n")[0];
+    if (remote) {
+      await gitOk(repo, ["fetch", "--quiet", "--no-tags", remote], 30_000);
+      let head = await gitOk(repo, ["symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`]);
+      if (!head) {
+        await gitOk(repo, ["remote", "set-head", remote, "--auto"], 30_000);
+        head = await gitOk(repo, ["symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`]);
+      }
+      if (head) return head;
+    }
+  }
+  const sha = await gitOk(repo, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+  if (!sha) throw new GitError("the repository has no commits yet, so there is nothing to branch from");
+  return "HEAD";
+}
+
+export function slug(s: string): string {
+  return (
+    s
+      .toLowerCase()
+      .normalize("NFKD")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48)
+      .replace(/-+$/g, "") || "session"
+  );
+}
+
+async function branchExists(repo: string, branch: string): Promise<boolean> {
+  return (await gitOk(repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`])) !== undefined;
+}
+
+export interface Worktree {
+  path: string;
+  branch: string;
+  /** The ref it was created from, such as `origin/main`. */
+  base: string;
+  /** Commit of `base` at creation, so later diffs have a fixed point. */
+  baseSha: string;
+}
+
+/**
+ * Create `<worktreesRoot>/<project>/<name>` on a new `pi/<name>` branch.
+ * Picks a free name by suffixing `-2`, `-3`, ... when needed.
+ */
+export async function createWorktree(opts: {
+  repo: string;
+  worktreesRoot: string;
+  project: string;
+  name: string;
+  base: string;
+  lockReason: string;
+}): Promise<Worktree> {
+  const baseSha = await git(opts.repo, ["rev-parse", "--verify", `${opts.base}^{commit}`]);
+  const stem = slug(opts.name);
+  for (let i = 1; i < 100; i++) {
+    const name = i === 1 ? stem : `${stem}-${i}`;
+    const path = join(opts.worktreesRoot, opts.project, name);
+    const branch = `pi/${name}`;
+    if (existsSync(path) || (await branchExists(opts.repo, branch))) continue;
+    mkdirSync(dirname(path), { recursive: true });
+    await git(opts.repo, [
+      "worktree",
+      "add",
+      "--lock",
+      "--reason",
+      opts.lockReason,
+      "-b",
+      branch,
+      path,
+      baseSha,
+    ]);
+    await copyWorktreeIncludes(opts.repo, path);
+    return { path, branch, base: opts.base, baseSha };
+  }
+  throw new GitError(`no free worktree name for ${stem}`);
+}
+
+/**
+ * Copy gitignored files that `.worktreeinclude` lists (same rules as Claude
+ * Code): a file is copied when it matches `.worktreeinclude` and is ignored
+ * by git. Tracked files are never copied; the checkout already has them.
+ */
+export async function copyWorktreeIncludes(repo: string, dest: string): Promise<string[]> {
+  const includeFile = join(repo, ".worktreeinclude");
+  if (!existsSync(includeFile)) return [];
+  const list = async (args: string[]) =>
+    new Set(
+      (await gitOk(repo, ["ls-files", "--others", "--ignored", "--directory", ...args]))
+        ?.split("\n")
+        .filter(Boolean) ?? [],
+    );
+  const included = await list([`--exclude-from=${includeFile}`]);
+  const ignored = await list(["--exclude-standard"]);
+  const copied: string[] = [];
+  for (const rel of included) {
+    if (!ignored.has(rel)) continue;
+    const from = join(repo, rel);
+    const to = join(dest, rel);
+    try {
+      const isDir = statSync(from).isDirectory();
+      mkdirSync(dirname(to), { recursive: true });
+      cpSync(from, to, { recursive: isDir, force: false, errorOnExist: false, verbatimSymlinks: true });
+      copied.push(rel);
+    } catch {
+      // A file that vanished or can't be read is skipped, not fatal.
+    }
+  }
+  return copied;
+}
+
+export async function lockWorktree(repo: string, path: string, reason: string): Promise<void> {
+  await gitOk(repo, ["worktree", "lock", "--reason", reason, path]);
+}
+
+export async function unlockWorktree(repo: string, path: string): Promise<void> {
+  await gitOk(repo, ["worktree", "unlock", path]);
+}
+
+export interface WorktreeWork {
+  /** Uncommitted or untracked changes (gitignored files don't count). */
+  dirty: boolean;
+  /** Commits on the branch that are not in its base commit. */
+  commits: number;
+}
+
+export async function worktreeWork(path: string, baseSha: string): Promise<WorktreeWork> {
+  const status = await git(path, ["status", "--porcelain"]);
+  const count = await gitOk(path, ["rev-list", "--count", `${baseSha}..HEAD`]);
+  return { dirty: status.length > 0, commits: Number(count ?? 0) };
+}
+
+/** Remove a worktree and delete its branch. */
+export async function removeWorktree(repo: string, path: string, branch: string): Promise<void> {
+  await gitOk(repo, ["worktree", "unlock", path]);
+  await git(repo, ["worktree", "remove", "--force", path]);
+  await gitOk(repo, ["branch", "-D", branch]);
+}
+
+/** Locks held by pi-rc whose session is no longer running. */
+export async function lockedWorktrees(repo: string): Promise<{ path: string; reason: string }[]> {
+  const out = await gitOk(repo, ["worktree", "list", "--porcelain"]);
+  if (!out) return [];
+  const result: { path: string; reason: string }[] = [];
+  for (const block of out.split("\n\n")) {
+    const path = /^worktree (.+)$/m.exec(block)?.[1];
+    const reason = /^locked ?(.*)$/m.exec(block)?.[1];
+    if (path && reason !== undefined) result.push({ path, reason });
+  }
+  return result;
+}

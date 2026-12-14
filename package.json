@@ -1,0 +1,10 @@
+{
+  "name": "pi-desktop",
+  "private": true,
+  "license": "MIT",
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "test": "npm test --workspaces",
+    "check": "npm run check --workspaces"
+  }
+}

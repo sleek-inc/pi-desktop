@@ -1,0 +1,23 @@
+[package]
+name = "pi-relay"
+description = "Relay that routes host and client frames and keeps the ordered session log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pi-protocol.workspace = true
+axum = { version = "0.8", features = ["ws"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite = "0.30"

@@ -1,0 +1,5 @@
+[env]
+# ts-rs writes TypeScript bindings for the pi-rc extension here.
+TS_RS_EXPORT_DIR = { value = "packages/pi-rc/src/protocol", relative = true }
+TS_RS_IMPORT_EXTENSION = "ts"
+TS_RS_LARGE_INT = "number"
