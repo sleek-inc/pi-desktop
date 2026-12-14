@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { findPiPackage, resolveSettings } from "./config.ts";
 import { RelayLink } from "./relay-link.ts";
+import { formatCode } from "./seal.ts";
 import { plainStyle, statusLines } from "./status.ts";
 import { type PastSession, Supervisor } from "./supervisor.ts";
 
@@ -74,8 +75,16 @@ if (process.stdout.isTTY) {
   link.onChange(draw);
   draw();
 } else {
-  link.onChange(() => console.log(`[pi-rc] relay ${link.state}${link.lastError ? `: ${link.lastError}` : ""}`));
+  let last = "";
+  link.onChange(() => {
+    const line = `relay ${link.state}${link.lastError ? `: ${link.lastError}` : ""}${
+      link.pairing?.expiresAt ? `; pairing code ${formatCode(link.pairing.code)}` : ""
+    }`;
+    if (line !== last) console.log(`[pi-rc] ${line}`);
+    last = line;
+  });
 }
+process.on("SIGUSR1", () => link.startPairing());
 
 let stopping = false;
 const stop = async () => {

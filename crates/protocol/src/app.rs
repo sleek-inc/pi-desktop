@@ -50,8 +50,9 @@ pub enum AppRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         prompt: Option<String>,
-        #[serde(default)]
-        base: BaseChoice,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        base: Option<BaseChoice>,
         /// `provider/model` passed to pi as `--model`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -79,8 +80,9 @@ pub enum AppRequest {
     },
     CloseSession {
         session_id: String,
-        #[serde(default)]
-        action: CloseAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        action: Option<CloseAction>,
     },
 }
 
@@ -205,7 +207,7 @@ mod tests {
                 project_id: "p1".into(),
                 name: None,
                 prompt: Some("hi".into()),
-                base: BaseChoice::Default,
+                base: None,
                 model: None
             }
         );

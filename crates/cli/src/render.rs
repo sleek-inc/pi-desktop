@@ -1,6 +1,6 @@
 //! Turns session events (pi RPC records) into terminal output.
 
-use pi_protocol::Event;
+use pi_client::OpenedEvent;
 use serde_json::Value;
 use std::io::Write;
 
@@ -29,11 +29,14 @@ impl Renderer {
     }
 
     /// Print one event. Returns true on `agent_settled`.
-    pub fn event(&mut self, ev: &Event) -> bool {
-        let rec = &ev.body.data;
+    pub fn event(&mut self, ev: &OpenedEvent) -> bool {
+        let rec = &ev.record;
         let ty = rec.get("type").and_then(Value::as_str).unwrap_or("");
         if self.json {
-            println!("{}", serde_json::to_string(ev).unwrap());
+            let line = serde_json::json!({
+                "session_id": ev.session_id, "seq": ev.seq, "kind": ev.kind, "ts": ev.ts, "record": rec,
+            });
+            println!("{line}");
             return ty == "agent_settled";
         }
         let dim = |s: &str| format!("\x1b[2m{s}\x1b[0m");

@@ -1,0 +1,20 @@
+[package]
+name = "pi-client"
+description = "Client side of Pi Desktop: device identity, pairing, sealed requests and session streams"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pi-protocol.workspace = true
+pi-seal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+futures-util.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

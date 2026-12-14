@@ -84,6 +84,7 @@ export default function piRc(pi: ExtensionAPI) {
           statusLines(sup, link, settings.relay, style).map((l) => truncateToWidth(l, width)),
         handleInput: (data: string) => {
           if (matchesKey(data, "q")) done();
+          else if (matchesKey(data, "p")) link.startPairing();
         },
         invalidate: () => {},
         dispose: () => {

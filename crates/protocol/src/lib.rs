@@ -20,7 +20,7 @@ use ts_rs::TS;
 pub mod app;
 
 /// Bumped on any breaking change to [`Frame`].
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Payload algorithm ids.
 pub mod alg {
@@ -101,6 +101,12 @@ pub struct Hello {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub token: Option<String>,
+    /// Base64 of 32 random bytes the device keeps. The relay remembers a hash
+    /// the first time it sees a device id and refuses later connections that
+    /// don't present the same secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub device_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -207,6 +213,38 @@ pub enum Frame {
         #[ts(type = "number")]
         head_seq: u64,
     },
+    /// Host to relay: open a pairing under this id for ten minutes.
+    PairOffer {
+        pairing_id: String,
+    },
+    /// Relay to host: the pairing is open.
+    PairOpen {
+        pairing_id: String,
+        #[ts(type = "number")]
+        expires_in_secs: u64,
+    },
+    /// Client to relay to host: join the pairing. The relay fills in `from`.
+    PairRequest(PairRequest),
+    /// Host to relay to client. On `accepted` the relay links the two devices.
+    PairResult(PairResult),
+    /// Host to relay: store key envelopes; the relay passes them on to the
+    /// devices they're for.
+    PutEnvelopes {
+        envelopes: Vec<KeyEnvelope>,
+    },
+    /// Client to relay: send me my envelopes from this host.
+    GetEnvelopes {
+        host_id: String,
+    },
+    /// Relay to client.
+    Envelopes {
+        host_id: String,
+        envelopes: Vec<KeyEnvelope>,
+    },
+    /// Host to relay: forget a paired client.
+    Unlink {
+        device_id: String,
+    },
     Error {
         code: ErrorCode,
         message: String,
@@ -214,6 +252,51 @@ pub enum Frame {
         #[ts(optional)]
         req_id: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PairRequest {
+    pub pairing_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub from: Option<String>,
+    /// Client device name, shown on the host.
+    pub name: String,
+    /// Base64 X-Wing public key of the client.
+    pub public_key: String,
+    /// Base64 HMAC proving the client knows the code.
+    pub mac: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PairResult {
+    pub to: String,
+    /// Filled in by the relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host_id: Option<String>,
+    pub accepted: bool,
+    /// Base64 HMAC proving the host knows the code and saw the client's key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+}
+
+/// A host key or session key, wrapped for one device. Opaque to the relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct KeyEnvelope {
+    pub kid: String,
+    pub device_id: String,
+    /// Base64 X-Wing ciphertext.
+    pub enc: String,
+    /// Base64 AES-256-GCM of the key.
+    pub wrapped: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

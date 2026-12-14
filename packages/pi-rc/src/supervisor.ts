@@ -12,7 +12,7 @@ import {
   worktreeWork,
 } from "./git.ts";
 import { type Project, scanProjects, WORKTREES_DIR } from "./scan.ts";
-import { type HostIdentity, loadIdentity, type SessionRecord, SessionIndex } from "./state.ts";
+import { type HostIdentity, KeyStore, loadIdentity, type SessionRecord, SessionIndex } from "./state.ts";
 import {
   type AppRequest,
   type AppResult,
@@ -73,6 +73,7 @@ const LOCK_PREFIX = "pi-rc session ";
 export class Supervisor {
   readonly root: string;
   readonly identity: HostIdentity;
+  readonly keys: KeyStore;
   readonly capacity: number;
   private depth: 1 | 2;
   private opts: SupervisorOptions;
@@ -92,6 +93,7 @@ export class Supervisor {
     this.depth = opts.depth ?? 1;
     this.capacity = opts.capacity ?? 8;
     this.identity = loadIdentity(opts.root);
+    this.keys = new KeyStore(opts.root);
     this.index = new SessionIndex(opts.root);
   }
 
@@ -379,7 +381,7 @@ export class Supervisor {
         await this.stopSession(this.session(req.session_id));
         return this.summary(this.session(req.session_id));
       case "close_session":
-        return this.closeSession(req.session_id, req.action);
+        return this.closeSession(req.session_id, req.action ?? "keep");
     }
   }
 

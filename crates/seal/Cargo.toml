@@ -8,3 +8,14 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+pi-protocol.workspace = true
+serde_json.workspace = true
+aes-gcm = "0.11.1"
+base64 = "0.23.1"
+getrandom = "0.4.4"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+scrypt = "0.12.0"
+sha2 = "0.11.3"
+thiserror = "2"
+x-wing = "0.1.1"

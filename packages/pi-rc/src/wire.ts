@@ -10,6 +10,8 @@ export type { EventKind } from "./protocol/EventKind.ts";
 export type { Frame } from "./protocol/Frame.ts";
 export type { HostStatus } from "./protocol/HostStatus.ts";
 export type { HostUpdate } from "./protocol/HostUpdate.ts";
+export type { KeyEnvelope } from "./protocol/KeyEnvelope.ts";
+export type { PairRequest } from "./protocol/PairRequest.ts";
 export type { Payload } from "./protocol/Payload.ts";
 export type { ProjectInfo } from "./protocol/ProjectInfo.ts";
 export type { SessionState } from "./protocol/SessionState.ts";
@@ -20,7 +22,7 @@ import type { EventKind } from "./protocol/EventKind.ts";
 import type { Payload } from "./protocol/Payload.ts";
 
 /** Must match `PROTOCOL_VERSION` in crates/protocol. */
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 export function plain(data: unknown): Payload {
   return { alg: "plain", data: data as Payload["data"] };

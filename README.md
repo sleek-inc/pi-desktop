@@ -8,6 +8,10 @@ project server: every subfolder is a project, every session runs as its own
 a relay over outbound WebSockets. Pi Desktop (and, for now, the `pdctl` CLI)
 shows hosts, projects and sessions and streams them live.
 
+Everything between host and clients is sealed end to end. The relay routes
+and stores ciphertext only: it never sees prompts, output, code, file paths
+or project names.
+
 ```
  ~/codebases                         relay                      your laptop
 ┌──────────────────────┐   wss   ┌────────────┐   wss   ┌──────────────────┐
@@ -22,21 +26,23 @@ shows hosts, projects and sessions and streams them live.
 | Path | What |
 |---|---|
 | `crates/protocol` | Wire frames (serde), exported to TypeScript with ts-rs |
-| `crates/seal` | End-to-end sealing of payloads (M1) |
-| `crates/relay` | `pi-relay`: axum + tokio relay with replay by `seq` |
+| `crates/seal` | X-Wing + AES-256-GCM sealing and pairing codes |
+| `crates/relay` | `pi-relay`: axum + tokio relay on MongoDB, replay by `seq` |
+| `crates/client` | Client library: identity, pairing, sealed requests and streams |
 | `crates/cli` | `pdctl`: command-line client |
+| `deploy` | Docker compose for a self-hosted relay |
 | `crates/desktop` | The desktop app (M2) |
 | `packages/pi-rc` | `@sleek-inc/pi-rc`: the pi extension behind `pi --rc` and `/rc` |
 
-## Try it locally (M0)
+## Try it locally
 
-Needs Rust (stable), Node 22.18+ and pi 1.10+.
+Needs Rust (stable), Node 22.18+ and pi 1.10+. MongoDB is optional locally.
 
 ```sh
 cargo build
 npm install
 
-# 1. a relay on localhost
+# 1. a relay on localhost (add --mongo-uri to keep state across restarts)
 ./target/debug/pi-relay
 
 # 2. in a folder whose subfolders are your projects
@@ -44,8 +50,10 @@ cd ~/codebases
 pi -e ~/path/to/pi-desktop/packages/pi-rc --rc
 #   or without pi's TUI (systemd, containers):
 #   node ~/path/to/pi-desktop/packages/pi-rc/src/headless.ts
+# The status screen shows a pairing code until a device pairs (p for a new one).
 
-# 3. from anywhere
+# 3. from anywhere: pair once, then use it
+./target/debug/pdctl pair K7P2-9XQM-4TWD-HC3A
 ./target/debug/pdctl projects
 ./target/debug/pdctl start api "add a test for the parser"
 ./target/debug/pdctl send <session-id-prefix> "now run it"
@@ -67,6 +75,33 @@ session never removes a worktree with uncommitted changes or new commits
 unless you ask for `--action discard`. Folders that aren't git repos run their
 sessions in place.
 
+### Pairing and sealing
+
+* Each client device has an X-Wing (X25519 + ML-KEM-768) key pair. The host
+  makes AES-256-GCM keys, one for requests and host updates and one per
+  session, and wraps them for each paired device. The relay stores the
+  wrapped keys but can't open them.
+* Every sealed payload binds its routing data (session, seq, kind, request
+  id) as associated data, so the relay can't reorder or move frames.
+* The pairing code on the host screen is 16 characters. The relay sees only
+  the first six. Both ends prove knowledge of the whole code with an HMAC
+  over the keys they exchanged (key from scrypt), so a relay that swaps keys
+  fails the check. Three wrong tries burn the code.
+* Each device presents a secret on connect; the relay remembers its hash the
+  first time and refuses impostors after that. Only paired clients can reach
+  a host, subscribe to its sessions or receive its keys.
+* If every paired device is lost, sealed history can't be read again.
+
+### Self-hosted relay
+
+```sh
+PI_RELAY_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker-compose.yml up -d
+```
+
+That runs the relay and MongoDB as a single-node replica set. Put TLS in
+front (Caddy, nginx, a load balancer) and point hosts and clients at
+`wss://your-host/ws` with the same token.
+
 ### Settings
 
 | Flag (`pi --rc`) | Headless | Env | Default |
@@ -77,20 +112,27 @@ sessions in place.
 | `--rc-depth` | `--depth` | `PI_RC_DEPTH` | 1 (2 also expands `org/repo`) |
 | `--rc-model` | `--model` | `PI_RC_MODEL` | pi's default |
 
-`pi-relay` takes `--listen` (`PI_RELAY_LISTEN`, default `127.0.0.1:8787`) and
-`--token` (`PI_RELAY_TOKEN`, required off loopback).
+`pi-relay` takes `--listen` (`PI_RELAY_LISTEN`, default `127.0.0.1:8787`),
+`--token` (`PI_RELAY_TOKEN`, required off loopback) and `--mongo-uri`
+(`PI_RELAY_MONGO_URI`; without it state lives in memory).
 
 ## Development
 
 ```sh
 cargo test --workspace        # also regenerates packages/pi-rc/src/protocol
 npm run check && npm test     # type-check and test pi-rc
+
+# relay tests against MongoDB too
+PI_RELAY_TEST_MONGO="mongodb://127.0.0.1:27017/?replicaSet=rs0" cargo test -p pi-relay
+
+# after changing sealing on either side, refresh the cross-language vectors
+node packages/pi-rc/scripts/seal-vectors.ts && cargo test -p pi-seal
 ```
 
 ## Roadmap
 
-- **M0** Supervisor spike: status screen, folder scan, a worktree per session, pi RPC children, local relay, CLI client. *(this)*
-- **M1** Relay on MongoDB, pairing with key commitment, end-to-end sealing, docker compose.
+- **M0** Supervisor spike: status screen, folder scan, a worktree per session, pi RPC children, local relay, CLI client. *(done)*
+- **M1** Relay on MongoDB, pairing with key commitment, end-to-end sealing, docker compose. *(done)*
 - **M2** GPUI desktop app: hosts, projects, sessions, streaming transcript, prompt, stop and steer.
 - **M3** Parity: tool cards, diffs and finish actions, pickers, trust prompts, notifications, forks, idle reaping.
 - **M4** Signed installers, hosted relay with accounts, worktrees from pull requests.

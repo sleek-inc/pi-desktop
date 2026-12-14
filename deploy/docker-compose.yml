@@ -1,0 +1,45 @@
+# Self-hosted relay: one relay and MongoDB as a single-node replica set.
+#
+#   PI_RELAY_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker-compose.yml up -d
+#
+# Put TLS in front (Caddy, nginx, a cloud load balancer) and give hosts and
+# clients wss://your-host/ws plus the token.
+name: pi-relay
+
+services:
+  mongo:
+    image: mongo:8
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      # Initiates the replica set on first start, then reports its health.
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "try { rs.status().ok } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'mongo:27017'}]}).ok }"
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+
+  relay:
+    build:
+      context: ..
+      dockerfile: deploy/relay.Dockerfile
+    environment:
+      PI_RELAY_MONGO_URI: mongodb://mongo:27017/pi_relay?replicaSet=rs0
+      PI_RELAY_TOKEN: ${PI_RELAY_TOKEN:?set PI_RELAY_TOKEN}
+      RUST_LOG: info
+    ports:
+      - "${PI_RELAY_PORT:-8787}:8787"
+    depends_on:
+      mongo:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  mongo-data:

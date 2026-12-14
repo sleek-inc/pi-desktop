@@ -1,8 +1,12 @@
+//! Relay behaviour over real WebSockets, against the in-memory store and,
+//! when `PI_RELAY_TEST_MONGO` holds a connection string, against MongoDB.
+
 use futures_util::{SinkExt, StreamExt};
 use pi_protocol::{
-    Event, EventKind, Frame, Hello, HostEvent, PROTOCOL_VERSION, Payload, Request, Response, Role,
+    ErrorCode, Event, EventKind, Frame, Hello, HostEvent, KeyEnvelope, PROTOCOL_VERSION,
+    PairRequest, PairResult, Payload, Request, Response, Role,
 };
-use pi_relay::{Config, Relay, store::MemoryStore};
+use pi_relay::{Config, Relay, mongo::MongoStore, store::MemoryStore, store::Store};
 use serde_json::json;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -10,8 +14,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-async fn start(config: Config) -> String {
-    let relay = Relay::new(MemoryStore::new(), config);
+async fn start<S: Store>(store: S, config: Config) -> String {
+    let relay = Relay::new(store, config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, relay.router()).await.unwrap() });
@@ -35,7 +39,26 @@ async fn recv(ws: &mut Ws) -> Frame {
     }
 }
 
-async fn connect(url: &str, role: Role, id: &str, token: Option<&str>) -> (Ws, Frame) {
+/// Next frame that isn't a host list.
+async fn recv_skip_list(ws: &mut Ws) -> Frame {
+    loop {
+        match recv(ws).await {
+            Frame::HostList { .. } => continue,
+            f => return f,
+        }
+    }
+}
+
+const SECRET_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+const SECRET_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
+async fn connect(
+    url: &str,
+    role: Role,
+    id: &str,
+    secret: &str,
+    token: Option<&str>,
+) -> (Ws, Frame) {
     let (mut ws, _) = connect_async(url).await.unwrap();
     send(
         &mut ws,
@@ -45,6 +68,7 @@ async fn connect(url: &str, role: Role, id: &str, token: Option<&str>) -> (Ws, F
             name: Some(format!("{id}-name")),
             protocol: PROTOCOL_VERSION,
             token: token.map(Into::into),
+            device_secret: Some(secret.into()),
         }),
     )
     .await;
@@ -63,34 +87,87 @@ fn event(session: &str, seq: u64) -> Frame {
     })
 }
 
-#[tokio::test]
-async fn request_response_events_and_replay() {
-    let url = start(Config::default()).await;
-    let (mut host, w) = connect(&url, Role::Host, "h1", None).await;
-    assert!(matches!(w, Frame::Welcome(_)));
-    let (mut client, w) = connect(&url, Role::Client, "c1", None).await;
-    assert!(matches!(w, Frame::Welcome(_)));
-    match recv(&mut client).await {
-        Frame::HostList { hosts } => {
-            assert_eq!(hosts.len(), 1);
-            assert!(hosts[0].online);
-            assert_eq!(hosts[0].name.as_deref(), Some("h1-name"));
-        }
-        f => panic!("{f:?}"),
-    }
+fn request(host: &str, id: &str) -> Frame {
+    Frame::Request(Request {
+        host_id: host.into(),
+        req_id: id.into(),
+        from: None,
+        body: Payload::plain(json!({"op": "status"})),
+    })
+}
 
-    // Request goes to the host with `from` filled in; the response comes back.
+async fn pair(host: &mut Ws, client: &mut Ws, host_id: &str, client_id: &str, pairing_id: &str) {
     send(
-        &mut client,
-        &Frame::Request(Request {
-            host_id: "h1".into(),
-            req_id: "r1".into(),
+        host,
+        &Frame::PairOffer {
+            pairing_id: pairing_id.into(),
+        },
+    )
+    .await;
+    assert!(matches!(recv_skip_list(host).await, Frame::PairOpen { .. }));
+    send(
+        client,
+        &Frame::PairRequest(PairRequest {
+            pairing_id: pairing_id.to_lowercase(),
             from: None,
-            body: Payload::plain(json!({"op": "status"})),
+            name: "laptop".into(),
+            public_key: "pk".into(),
+            mac: "m".into(),
         }),
     )
     .await;
-    let Frame::Request(r) = recv(&mut host).await else {
+    let Frame::PairRequest(p) = recv_skip_list(host).await else {
+        panic!()
+    };
+    assert_eq!(p.from.as_deref(), Some(client_id));
+    send(
+        host,
+        &Frame::PairResult(PairResult {
+            to: client_id.into(),
+            host_id: None,
+            accepted: true,
+            mac: Some("hm".into()),
+            error: None,
+        }),
+    )
+    .await;
+    match recv_skip_list(client).await {
+        Frame::PairResult(r) => {
+            assert!(r.accepted);
+            assert_eq!(r.host_id.as_deref(), Some(host_id));
+        }
+        f => panic!("{f:?}"),
+    }
+    match recv(client).await {
+        Frame::HostList { hosts } => {
+            assert!(hosts.iter().any(|h| h.host_id == host_id && h.online))
+        }
+        f => panic!("{f:?}"),
+    }
+}
+
+async fn full_flow<S: Store>(store: S) {
+    let url = start(store, Config::default()).await;
+    let (mut host, w) = connect(&url, Role::Host, "h1", SECRET_A, None).await;
+    assert!(matches!(w, Frame::Welcome(_)));
+    let (mut client, w) = connect(&url, Role::Client, "c1", SECRET_A, None).await;
+    assert!(matches!(w, Frame::Welcome(_)));
+    // Not paired yet: no hosts, and requests are refused.
+    assert_eq!(recv(&mut client).await, Frame::HostList { hosts: vec![] });
+    send(&mut client, &request("h1", "r0")).await;
+    assert!(matches!(
+        recv(&mut client).await,
+        Frame::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+
+    pair(&mut host, &mut client, "h1", "c1", "ABC123").await;
+
+    // Request goes to the host with `from` filled in; the response comes back.
+    send(&mut client, &request("h1", "r1")).await;
+    let Frame::Request(r) = recv_skip_list(&mut host).await else {
         panic!()
     };
     assert_eq!(r.from.as_deref(), Some("c1"));
@@ -108,7 +185,7 @@ async fn request_response_events_and_replay() {
     };
     assert_eq!(r.req_id, "r1");
 
-    // Host events reach clients with host_id set.
+    // Host events reach paired clients with host_id set.
     send(
         &mut host,
         &Frame::HostEvent(HostEvent {
@@ -122,12 +199,46 @@ async fn request_response_events_and_replay() {
     };
     assert_eq!(he.host_id.as_deref(), Some("h1"));
 
+    // Key envelopes: stored, pushed to the device, fetched on request. Ones
+    // for unpaired devices are dropped.
+    let env = |d: &str, kid: &str| KeyEnvelope {
+        kid: kid.into(),
+        device_id: d.into(),
+        enc: "e".into(),
+        wrapped: "w".into(),
+    };
+    send(
+        &mut host,
+        &Frame::PutEnvelopes {
+            envelopes: vec![env("c1", "hk_1"), env("c9", "hk_1")],
+        },
+    )
+    .await;
+    match recv(&mut client).await {
+        Frame::Envelopes { host_id, envelopes } => {
+            assert_eq!(host_id, "h1");
+            assert_eq!(envelopes, vec![env("c1", "hk_1")]);
+        }
+        f => panic!("{f:?}"),
+    }
+    send(
+        &mut client,
+        &Frame::GetEnvelopes {
+            host_id: "h1".into(),
+        },
+    )
+    .await;
+    let Frame::Envelopes { envelopes, .. } = recv(&mut client).await else {
+        panic!()
+    };
+    assert_eq!(envelopes.len(), 1);
+
     // Events before subscribing are stored, duplicates dropped.
     for seq in 1..=3 {
         send(&mut host, &event("s1", seq)).await;
     }
     send(&mut host, &event("s1", 2)).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     send(
         &mut client,
@@ -165,48 +276,153 @@ async fn request_response_events_and_replay() {
         panic!()
     };
     assert!(!hosts[0].online);
-    let (_host, w) = connect(&url, Role::Host, "h1", None).await;
+    let (_bad, w) = connect(&url, Role::Host, "h1", SECRET_B, None).await;
+    assert!(
+        matches!(
+            w,
+            Frame::Error {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ),
+        "wrong secret must be refused: {w:?}"
+    );
+    let (mut host, w) = connect(&url, Role::Host, "h1", SECRET_A, None).await;
     let Frame::Welcome(w) = w else { panic!() };
     assert_eq!(w.session_heads.get("s1"), Some(&4));
 
-    // Another host may not write into h1's session.
-    let (mut other, _) = connect(&url, Role::Host, "h2", None).await;
-    send(&mut other, &event("s1", 5)).await;
-    assert!(matches!(recv(&mut other).await, Frame::Error { .. }));
-}
-
-#[tokio::test]
-async fn offline_host_and_token() {
-    let url = start(Config {
-        token: Some("t0k".into()),
-    })
-    .await;
-    let (_, f) = connect(&url, Role::Client, "c1", Some("wrong")).await;
+    // A client can't pose as a host under its own id.
+    let (_, w) = connect(&url, Role::Host, "c1", SECRET_A, None).await;
     assert!(matches!(
-        f,
+        w,
         Frame::Error {
-            code: pi_protocol::ErrorCode::Unauthorized,
+            code: ErrorCode::Unauthorized,
             ..
         }
     ));
 
-    let (mut client, _) = connect(&url, Role::Client, "c1", Some("t0k")).await;
-    let _ = recv(&mut client).await; // host list
+    // Another host may not write into h1's session, and an unpaired client
+    // may not subscribe to it.
+    let (mut other, _) = connect(&url, Role::Host, "h2", SECRET_A, None).await;
+    send(&mut other, &event("s1", 5)).await;
+    assert!(matches!(recv(&mut other).await, Frame::Error { .. }));
+    let (mut stranger, _) = connect(&url, Role::Client, "c2", SECRET_A, None).await;
+    let _ = recv(&mut stranger).await; // empty host list
+    send(
+        &mut stranger,
+        &Frame::Subscribe {
+            session_id: "s1".into(),
+            after_seq: 0,
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv(&mut stranger).await,
+        Frame::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+
+    // Unlink revokes access.
+    send(
+        &mut host,
+        &Frame::Unlink {
+            device_id: "c1".into(),
+        },
+    )
+    .await;
+    loop {
+        match recv(&mut client).await {
+            Frame::HostList { hosts } if hosts.is_empty() => break,
+            _ => continue,
+        }
+    }
+    send(&mut client, &request("h1", "r2")).await;
+    assert!(matches!(
+        recv(&mut client).await,
+        Frame::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn memory_store() {
+    full_flow(MemoryStore::new()).await;
+}
+
+#[tokio::test]
+async fn mongo_store() {
+    let Ok(uri) = std::env::var("PI_RELAY_TEST_MONGO") else {
+        eprintln!("PI_RELAY_TEST_MONGO not set; skipping");
+        return;
+    };
+    let db = format!("pi_relay_test_{}", std::process::id());
+    let store = MongoStore::connect(&uri, Some(&db)).await.unwrap();
+    full_flow(store).await;
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    client.database(&db).drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pairing_errors_and_token() {
+    let url = start(
+        MemoryStore::new(),
+        Config {
+            token: Some("t0k".into()),
+        },
+    )
+    .await;
+    let (_, f) = connect(&url, Role::Client, "c1", SECRET_A, Some("wrong")).await;
+    assert!(matches!(
+        f,
+        Frame::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+
+    let (mut client, _) = connect(&url, Role::Client, "c1", SECRET_A, Some("t0k")).await;
+    let _ = recv(&mut client).await;
     send(
         &mut client,
-        &Frame::Request(Request {
-            host_id: "nope".into(),
-            req_id: "r9".into(),
+        &Frame::PairRequest(PairRequest {
+            pairing_id: "ZZZZZZ".into(),
             from: None,
-            body: Payload::plain(json!({})),
+            name: "x".into(),
+            public_key: "pk".into(),
+            mac: "m".into(),
         }),
     )
     .await;
-    match recv(&mut client).await {
-        Frame::Error { code, req_id, .. } => {
-            assert_eq!(code, pi_protocol::ErrorCode::HostOffline);
-            assert_eq!(req_id.as_deref(), Some("r9"));
+    assert!(matches!(
+        recv(&mut client).await,
+        Frame::Error {
+            code: ErrorCode::NotFound,
+            ..
         }
-        f => panic!("{f:?}"),
-    }
+    ));
+
+    // A host can't answer a pair request nobody made.
+    let (mut host, _) = connect(&url, Role::Host, "h1", SECRET_A, Some("t0k")).await;
+    send(
+        &mut host,
+        &Frame::PairResult(PairResult {
+            to: "c1".into(),
+            host_id: None,
+            accepted: true,
+            mac: None,
+            error: None,
+        }),
+    )
+    .await;
+    assert!(matches!(
+        recv(&mut host).await,
+        Frame::Error {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    ));
 }

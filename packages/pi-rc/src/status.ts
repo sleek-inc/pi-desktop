@@ -1,4 +1,5 @@
 import type { RelayLink } from "./relay-link.ts";
+import { formatCode } from "./seal.ts";
 import type { Supervisor } from "./supervisor.ts";
 
 export interface Style {
@@ -44,9 +45,20 @@ export function statusLines(sup: Supervisor, link: RelayLink, relayUrl: string, 
     `  ${linkText}`,
     st.dim(`  relay   ${relayUrl}`),
     st.dim(`  host    ${s.host_id}`),
-    `  projects ${s.projects}   sessions ${s.running} / ${s.capacity} running`,
+    `  projects ${s.projects}   sessions ${s.running} / ${s.capacity} running   devices ${sup.keys.devices.length} paired`,
     "",
   ];
+
+  if (link.pairing) {
+    const left = link.pairing.expiresAt ? Math.max(0, Math.round((link.pairing.expiresAt - Date.now()) / 60000)) : undefined;
+    lines.push(
+      st.bold("  Pair a device") + st.dim("  (in Pi Desktop: Add host, or `pdctl pair <code>`)"),
+      `  ${st.accent(st.bold(formatCode(link.pairing.code)))}  ${st.dim(
+        left === undefined ? "waiting for relay" : left > 0 ? `${left} min left` : "expired: press p",
+      )}`,
+      "",
+    );
+  }
 
   const sessions = sup
     .sessions()
@@ -69,6 +81,6 @@ export function statusLines(sup: Supervisor, link: RelayLink, relayUrl: string, 
     for (const a of sup.activity.slice(-maxActivity)) lines.push(st.dim(`  ${a}`));
     lines.push("");
   }
-  lines.push(st.dim("  q: stop serving"));
+  lines.push(st.dim("  p: pairing code   q: stop serving"));
   return lines;
 }

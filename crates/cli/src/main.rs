@@ -1,7 +1,7 @@
 //! `pdctl`: talk to pi --rc hosts through a relay from the command line.
 //!
 //! ```text
-//! pdctl hosts
+//! pdctl pair K7P2-9XQM-4TWD-HC3A
 //! pdctl projects
 //! pdctl sessions api
 //! pdctl start api "add a test for the parser"
@@ -11,17 +11,15 @@
 
 mod render;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use futures_util::{SinkExt, StreamExt};
+use pi_client::{Conn, Identity, default_identity_path};
+use pi_protocol::Frame;
 use pi_protocol::app::{
-    AppRequest, AppResult, BaseChoice, CloseAction, HostStatus, ProjectInfo, SessionSummary,
+    AppRequest, BaseChoice, CloseAction, HostStatus, ProjectInfo, SessionSummary,
 };
-use pi_protocol::{Frame, Hello, HostInfo, PROTOCOL_VERSION, Payload, Request, Role};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
-use tokio::net::TcpStream;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(version, about = "Command-line client for pi --rc hosts")]
@@ -40,7 +38,10 @@ struct Cli {
     /// Host id or name. Defaults to the only online host.
     #[arg(long, global = true, env = "PI_HOST")]
     host: Option<String>,
-    /// Print raw frames as JSON lines instead of rendering them.
+    /// This device's identity file.
+    #[arg(long, global = true, env = "PDCTL_IDENTITY")]
+    identity: Option<PathBuf>,
+    /// Print opened events as JSON lines instead of rendering them.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -62,7 +63,11 @@ enum Close {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// List hosts the relay knows.
+    /// Pair this device with the host showing the code.
+    Pair { code: String },
+    /// This device's id and key fingerprint.
+    Whoami,
+    /// List the hosts this device is paired with.
     Hosts,
     /// Show a host's status.
     Status,
@@ -114,241 +119,90 @@ enum Cmd {
     Rpc { session: String, command: String },
 }
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-struct Conn {
-    ws: Ws,
-    backlog: VecDeque<Frame>,
-    hosts: Vec<HostInfo>,
-    next_id: u64,
-}
-
-impl Conn {
-    async fn open(url: &str, token: Option<String>) -> Result<Self> {
-        let (ws, _) = connect_async(url)
-            .await
-            .with_context(|| format!("connecting to {url}"))?;
-        let mut c = Conn {
-            ws,
-            backlog: VecDeque::new(),
-            hosts: vec![],
-            next_id: 1,
-        };
-        c.send(&Frame::Hello(Hello {
-            role: Role::Client,
-            device_id: format!("cli-{}", uuid::Uuid::new_v4()),
-            name: Some("pdctl".into()),
-            protocol: PROTOCOL_VERSION,
-            token,
-        }))
-        .await?;
-        match c.read().await? {
-            Frame::Welcome(_) => {}
-            Frame::Error { message, .. } => bail!("relay: {message}"),
-            f => bail!("unexpected first frame: {f:?}"),
-        }
-        // The host list follows the welcome.
-        loop {
-            match c.read().await? {
-                Frame::HostList { hosts } => {
-                    c.hosts = hosts;
-                    break;
-                }
-                f => c.backlog.push_back(f),
-            }
-        }
-        Ok(c)
-    }
-
-    async fn send(&mut self, f: &Frame) -> Result<()> {
-        self.ws.send(Message::Text(f.to_json().into())).await?;
-        Ok(())
-    }
-
-    async fn read(&mut self) -> Result<Frame> {
-        loop {
-            match self.ws.next().await {
-                Some(Ok(Message::Text(t))) => return Ok(Frame::from_json(&t)?),
-                Some(Ok(Message::Close(_))) | None => bail!("relay closed the connection"),
-                Some(Ok(_)) => continue,
-                Some(Err(e)) => return Err(e.into()),
-            }
-        }
-    }
-
-    async fn next(&mut self) -> Result<Frame> {
-        if let Some(f) = self.backlog.pop_front() {
-            return Ok(f);
-        }
-        let f = self.read().await?;
-        if let Frame::HostList { hosts } = &f {
-            self.hosts = hosts.clone();
-        }
-        Ok(f)
-    }
-
-    fn pick_host(&self, want: Option<&str>) -> Result<String> {
-        if let Some(w) = want {
-            return self
-                .hosts
-                .iter()
-                .find(|h| h.host_id == w || h.name.as_deref() == Some(w))
-                .map(|h| h.host_id.clone())
-                .ok_or_else(|| anyhow!("no host {w}"));
-        }
-        let online: Vec<_> = self.hosts.iter().filter(|h| h.online).collect();
-        match online.as_slice() {
-            [one] => Ok(one.host_id.clone()),
-            [] => bail!("no host is online; run pi --rc on a machine first"),
-            _ => bail!("several hosts are online; pick one with --host"),
-        }
-    }
-
-    /// Send an app request to a host and wait for its result.
-    async fn call(&mut self, host: &str, req: &AppRequest) -> Result<Value> {
-        let req_id = format!("r{}", self.next_id);
-        self.next_id += 1;
-        self.send(&Frame::Request(Request {
-            host_id: host.into(),
-            req_id: req_id.clone(),
-            from: None,
-            body: Payload::plain(serde_json::to_value(req)?),
-        }))
-        .await?;
-        loop {
-            match self.read().await? {
-                Frame::Response(r) if r.req_id == req_id => {
-                    if !r.body.is_plain() {
-                        bail!("sealed responses arrive in M1");
-                    }
-                    let res: AppResult = serde_json::from_value(r.body.data)?;
-                    return if res.ok {
-                        Ok(res.data.unwrap_or(Value::Null))
-                    } else {
-                        Err(anyhow!(
-                            res.error.unwrap_or_else(|| "request failed".into())
-                        ))
-                    };
-                }
-                Frame::Error {
-                    req_id: Some(id),
-                    message,
-                    ..
-                } if id == req_id => bail!("{message}"),
-                Frame::HostList { hosts } => self.hosts = hosts,
-                f => self.backlog.push_back(f),
-            }
-        }
-    }
-
-    async fn project_id(&mut self, host: &str, want: &str) -> Result<String> {
-        let projects: Vec<ProjectInfo> =
-            serde_json::from_value(self.call(host, &AppRequest::ListProjects).await?)?;
-        projects
-            .iter()
-            .find(|p| p.id == want || p.name == want)
-            .map(|p| p.id.clone())
-            .ok_or_else(|| anyhow!("no project {want}"))
-    }
-
-    /// Resolve a session by id or unique id prefix across all projects.
-    async fn session(&mut self, host: &str, want: &str) -> Result<SessionSummary> {
-        let projects: Vec<ProjectInfo> =
-            serde_json::from_value(self.call(host, &AppRequest::ListProjects).await?)?;
-        let mut found = vec![];
-        for p in projects {
-            let list: Vec<SessionSummary> = serde_json::from_value(
-                self.call(host, &AppRequest::ListSessions { project_id: p.id })
-                    .await?,
-            )?;
-            found.extend(list.into_iter().filter(|s| s.id.starts_with(want)));
-        }
-        match found.len() {
-            1 => Ok(found.remove(0)),
-            0 => bail!("no session {want}"),
-            n => bail!("{n} sessions start with {want}; give more of the id"),
-        }
-    }
-
-    /// Subscribe and print until `settled` (or forever when `follow`).
-    async fn stream(
-        &mut self,
-        session_id: &str,
-        after: u64,
-        follow: bool,
-        json: bool,
-    ) -> Result<()> {
-        self.send(&Frame::Subscribe {
-            session_id: session_id.into(),
-            after_seq: after,
-        })
-        .await?;
-        let mut r = render::Renderer::new(json);
-        let mut replayed = false;
-        let mut last_settled = false;
-        loop {
-            match self.next().await? {
-                Frame::Event(ev) if ev.session_id == session_id => {
-                    last_settled = r.event(&ev);
-                    if last_settled && replayed && !follow {
-                        return Ok(());
-                    }
-                }
-                Frame::Replayed { session_id: s, .. } if s == session_id => {
-                    replayed = true;
-                    if last_settled && !follow {
-                        return Ok(());
-                    }
-                }
-                Frame::Error { message, .. } => bail!("relay: {message}"),
-                _ => {}
-            }
-        }
-    }
-
-    /// Subscribe from the current head and wait until replay is done, so a
-    /// command sent afterwards is streamed from its first event.
-    async fn subscribe_at_head(&mut self, session_id: &str, head: u64) -> Result<()> {
-        self.send(&Frame::Subscribe {
-            session_id: session_id.into(),
-            after_seq: head,
-        })
-        .await?;
-        loop {
-            match self.read().await? {
-                Frame::Replayed { session_id: s, .. } if s == session_id => return Ok(()),
-                f => self.backlog.push_back(f),
-            }
-        }
-    }
-}
-
 fn print_json(v: &Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap());
+}
+
+/// Print events for `session_id` until pi settles (or forever when `follow`).
+async fn stream(c: &mut Conn, session_id: &str, follow: bool, json: bool) -> Result<()> {
+    let mut r = render::Renderer::new(json);
+    loop {
+        match c.next().await? {
+            Frame::Event(ev) if ev.session_id == session_id => {
+                let opened = c.open_event(&ev).await?;
+                if r.event(&opened) && !follow {
+                    return Ok(());
+                }
+            }
+            Frame::Error { message, .. } => bail!("relay: {message}"),
+            _ => {}
+        }
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let mut c = Conn::open(&cli.relay, cli.token.clone()).await?;
+    let path = cli
+        .identity
+        .clone()
+        .unwrap_or_else(|| default_identity_path("pdctl"));
+    let machine = std::fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "this machine".into());
+    let identity = Identity::load_or_create(&path, &format!("pdctl on {machine}"))
+        .with_context(|| format!("identity {}", path.display()))?;
 
-    if let Cmd::Hosts = cli.cmd {
-        for h in &c.hosts {
+    if let Cmd::Whoami = cli.cmd {
+        println!("device  {}", identity.device_id());
+        println!("key     {}", identity.fingerprint());
+        println!("file    {}", path.display());
+        for (id, h) in identity.hosts() {
             println!(
-                "{} {}  {}",
-                if h.online { "●" } else { "○" },
-                h.host_id,
-                h.name.as_deref().unwrap_or("")
+                "paired  {id}  {}  via {}",
+                h.name.as_deref().unwrap_or(""),
+                h.relay
             );
         }
         return Ok(());
     }
+
+    let mut c = Conn::open(&cli.relay, cli.token.clone(), identity).await?;
+
+    match &cli.cmd {
+        Cmd::Pair { code } => {
+            eprintln!("pairing…");
+            let host = c.pair(code).await?;
+            let name = c
+                .hosts
+                .iter()
+                .find(|h| h.host_id == host)
+                .and_then(|h| h.name.clone());
+            println!(
+                "paired with {host}{}",
+                name.map(|n| format!(" ({n})")).unwrap_or_default()
+            );
+            return Ok(());
+        }
+        Cmd::Hosts => {
+            for h in &c.hosts {
+                println!(
+                    "{} {}  {}",
+                    if h.online { "●" } else { "○" },
+                    h.host_id,
+                    h.name.as_deref().unwrap_or("")
+                );
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     let host = c.pick_host(cli.host.as_deref())?;
 
     match cli.cmd {
-        Cmd::Hosts => unreachable!(),
+        Cmd::Pair { .. } | Cmd::Hosts | Cmd::Whoami => unreachable!(),
         Cmd::Status => {
-            let s: HostStatus = serde_json::from_value(c.call(&host, &AppRequest::Status).await?)?;
+            let s: HostStatus = c.call_as(&host, &AppRequest::Status).await?;
             println!("{}  {}", s.name, s.root);
             println!(
                 "projects {}   sessions {} / {} running",
@@ -405,13 +259,13 @@ async fn main() -> Result<()> {
                 project_id: pid,
                 name,
                 prompt: prompt.clone(),
-                base: match base {
+                base: Some(match base {
                     Base::Default => BaseChoice::Default,
                     Base::Head => BaseChoice::Head,
-                },
+                }),
                 model,
             };
-            let s: SessionSummary = serde_json::from_value(c.call(&host, &req).await?)?;
+            let s: SessionSummary = c.call_as(&host, &req).await?;
             eprintln!(
                 "session {}{}",
                 s.id,
@@ -421,7 +275,8 @@ async fn main() -> Result<()> {
                     .unwrap_or_default()
             );
             if !detach && prompt.is_some() {
-                c.stream(&s.id, 0, false, cli.json).await?;
+                c.subscribe(&s.id, 0).await?;
+                stream(&mut c, &s.id, false, cli.json).await?;
             }
         }
         Cmd::Send {
@@ -429,8 +284,8 @@ async fn main() -> Result<()> {
             prompt,
             steer,
         } => {
-            let s = c.session(&host, &session).await?;
-            c.subscribe_at_head(&s.id, s.head_seq).await?;
+            let s = c.find_session(&host, &session).await?;
+            c.subscribe(&s.id, s.head_seq).await?;
             let command = if steer {
                 json!({"type": "steer", "message": prompt})
             } else {
@@ -444,26 +299,15 @@ async fn main() -> Result<()> {
                 },
             )
             .await?;
-            // Already subscribed: keep reading from the backlog and socket.
-            let mut r = render::Renderer::new(cli.json);
-            loop {
-                match c.next().await? {
-                    Frame::Event(ev) if ev.session_id == s.id => {
-                        if r.event(&ev) {
-                            break;
-                        }
-                    }
-                    Frame::Error { message, .. } => bail!("relay: {message}"),
-                    _ => {}
-                }
-            }
+            stream(&mut c, &s.id, false, cli.json).await?;
         }
         Cmd::Attach { session, after } => {
-            let s = c.session(&host, &session).await?;
-            c.stream(&s.id, after, true, cli.json).await?;
+            let s = c.find_session(&host, &session).await?;
+            c.subscribe(&s.id, after).await?;
+            stream(&mut c, &s.id, true, cli.json).await?;
         }
         Cmd::Abort { session } => {
-            let s = c.session(&host, &session).await?;
+            let s = c.find_session(&host, &session).await?;
             c.call(
                 &host,
                 &AppRequest::Rpc {
@@ -474,12 +318,12 @@ async fn main() -> Result<()> {
             .await?;
         }
         Cmd::Stop { session } => {
-            let s = c.session(&host, &session).await?;
+            let s = c.find_session(&host, &session).await?;
             c.call(&host, &AppRequest::StopSession { session_id: s.id })
                 .await?;
         }
         Cmd::Close { session, action } => {
-            let s = c.session(&host, &session).await?;
+            let s = c.find_session(&host, &session).await?;
             let action = match action {
                 Close::Keep => CloseAction::Keep,
                 Close::Remove => CloseAction::RemoveIfClean,
@@ -490,14 +334,14 @@ async fn main() -> Result<()> {
                     &host,
                     &AppRequest::CloseSession {
                         session_id: s.id,
-                        action,
+                        action: Some(action),
                     },
                 )
                 .await?,
             );
         }
         Cmd::Rpc { session, command } => {
-            let s = c.session(&host, &session).await?;
+            let s = c.find_session(&host, &session).await?;
             let command: Value = serde_json::from_str(&command).context("command must be JSON")?;
             print_json(
                 &c.call(

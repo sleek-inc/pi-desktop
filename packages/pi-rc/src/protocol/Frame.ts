@@ -4,8 +4,11 @@ import type { Event } from "./Event.ts";
 import type { Hello } from "./Hello.ts";
 import type { HostEvent } from "./HostEvent.ts";
 import type { HostInfo } from "./HostInfo.ts";
+import type { KeyEnvelope } from "./KeyEnvelope.ts";
+import type { PairRequest } from "./PairRequest.ts";
+import type { PairResult } from "./PairResult.ts";
 import type { Request } from "./Request.ts";
 import type { Response } from "./Response.ts";
 import type { Welcome } from "./Welcome.ts";
 
-export type Frame = { "type": "hello" } & Hello | { "type": "welcome" } & Welcome | { "type": "host_list", hosts: Array<HostInfo>, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "event" } & Event | { "type": "host_event" } & HostEvent | { "type": "subscribe", session_id: string, after_seq: number, } | { "type": "unsubscribe", session_id: string, } | { "type": "replayed", session_id: string, head_seq: number, } | { "type": "error", code: ErrorCode, message: string, req_id?: string, };
+export type Frame = { "type": "hello" } & Hello | { "type": "welcome" } & Welcome | { "type": "host_list", hosts: Array<HostInfo>, } | { "type": "request" } & Request | { "type": "response" } & Response | { "type": "event" } & Event | { "type": "host_event" } & HostEvent | { "type": "subscribe", session_id: string, after_seq: number, } | { "type": "unsubscribe", session_id: string, } | { "type": "replayed", session_id: string, head_seq: number, } | { "type": "pair_offer", pairing_id: string, } | { "type": "pair_open", pairing_id: string, expires_in_secs: number, } | { "type": "pair_request" } & PairRequest | { "type": "pair_result" } & PairResult | { "type": "put_envelopes", envelopes: Array<KeyEnvelope>, } | { "type": "get_envelopes", host_id: string, } | { "type": "envelopes", host_id: string, envelopes: Array<KeyEnvelope>, } | { "type": "unlink", device_id: string, } | { "type": "error", code: ErrorCode, message: string, req_id?: string, };

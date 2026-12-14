@@ -6,8 +6,8 @@ export type AppRequest = { "op": "status" } | { "op": "list_projects" } | { "op"
 /**
  * Sent as the first prompt once pi is up.
  */
-prompt?: string, base: BaseChoice, 
+prompt?: string, base?: BaseChoice, 
 /**
  * `provider/model` passed to pi as `--model`.
  */
-model?: string, } | { "op": "resume_session", session_id: string, } | { "op": "rpc", session_id: string, command: Record<string, unknown>, } | { "op": "ui_response", session_id: string, response: Record<string, unknown>, } | { "op": "stop_session", session_id: string, } | { "op": "close_session", session_id: string, action: CloseAction, };
+model?: string, } | { "op": "resume_session", session_id: string, } | { "op": "rpc", session_id: string, command: Record<string, unknown>, } | { "op": "ui_response", session_id: string, response: Record<string, unknown>, } | { "op": "stop_session", session_id: string, } | { "op": "close_session", session_id: string, action?: CloseAction, };

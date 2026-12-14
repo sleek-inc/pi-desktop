@@ -9,4 +9,10 @@ device_id: string, name?: string, protocol: number,
 /**
  * Bearer token for the relay, when it requires one.
  */
-token?: string, };
+token?: string, 
+/**
+ * Base64 of 32 random bytes the device keeps. The relay remembers a hash
+ * the first time it sees a device id and refuses later connections that
+ * don't present the same secret.
+ */
+device_secret?: string, };

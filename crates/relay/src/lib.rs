@@ -2,8 +2,14 @@
 //! requests to hosts, responses back to the asking client, and appends each
 //! session event to an ordered log that clients can replay by `seq`.
 //!
-//! The relay reads only the frame envelope. Payloads pass through untouched.
+//! The relay reads only frame envelopes. Payloads are sealed end to end, and
+//! key envelopes are wrapped for devices, so the relay can't read either.
+//!
+//! Access: a client reaches a host only after pairing with it. Pairing runs
+//! through the relay but is verified by the two ends (see `pi_seal::pairing`);
+//! the relay records the resulting link and enforces it on every frame.
 
+pub mod mongo;
 pub mod store;
 
 use axum::{
@@ -16,7 +22,11 @@ use axum::{
     routing::get,
 };
 use futures_util::{SinkExt, StreamExt};
-use pi_protocol::{ErrorCode, Event, Frame, Hello, HostInfo, PROTOCOL_VERSION, Role, Welcome};
+use pi_protocol::{
+    ErrorCode, Event, Frame, Hello, HostInfo, KeyEnvelope, PROTOCOL_VERSION, PairRequest,
+    PairResult, Role, Welcome,
+};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +39,7 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Events sent per store read during replay.
 const REPLAY_PAGE: usize = 500;
 const PING_EVERY: Duration = Duration::from_secs(20);
+pub const PAIRING_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, Default)]
 pub struct Config {
@@ -39,9 +50,16 @@ pub struct Config {
 
 type Tx = mpsc::UnboundedSender<Message>;
 
-struct Peer {
+struct HostPeer {
     conn: u64,
     tx: Tx,
+}
+
+struct ClientPeer {
+    conn: u64,
+    tx: Tx,
+    /// Hosts this client is paired with.
+    links: HashSet<String>,
 }
 
 enum Sub {
@@ -52,10 +70,20 @@ enum Sub {
 
 #[derive(Default)]
 struct Routes {
-    hosts: HashMap<String, Peer>,
-    clients: HashMap<String, Peer>,
+    hosts: HashMap<String, HostPeer>,
+    clients: HashMap<String, ClientPeer>,
     /// session id -> client device id -> state
     subs: HashMap<String, HashMap<String, Sub>>,
+    /// client id -> (host id, pairing id) while a pair request is in flight
+    pending_pairs: HashMap<String, (String, String)>,
+}
+
+impl Routes {
+    fn linked(&self, client: &str, host: &str) -> bool {
+        self.clients
+            .get(client)
+            .is_some_and(|c| c.links.contains(host))
+    }
 }
 
 pub struct Relay<S: Store> {
@@ -63,6 +91,21 @@ pub struct Relay<S: Store> {
     config: Config,
     routes: Mutex<Routes>,
     next_conn: std::sync::atomic::AtomicU64,
+}
+
+fn text(frame: &Frame) -> Message {
+    Message::Text(frame.to_json().into())
+}
+
+fn err(code: ErrorCode, msg: impl Into<String>, req_id: Option<String>) -> Message {
+    text(&Frame::error(code, msg, req_id))
+}
+
+fn valid_pairing_id(id: &str) -> bool {
+    id.len() == 6
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
 impl<S: Store> Relay<S> {
@@ -82,34 +125,57 @@ impl<S: Store> Relay<S> {
             .with_state(self)
     }
 
-    async fn host_list(&self) -> Vec<HostInfo> {
-        let known = self.store.hosts().await.unwrap_or_default();
-        let routes = self.routes.lock().unwrap();
-        known
-            .into_iter()
-            .map(|h| HostInfo {
-                online: routes.hosts.contains_key(&h.host_id),
-                host_id: h.host_id,
-                name: h.name,
-            })
-            .collect()
+    /// The hosts a client is paired with, and whether each is online.
+    async fn host_list_for(&self, client: &str) -> Vec<HostInfo> {
+        let links: Vec<String> = {
+            let routes = self.routes.lock().unwrap();
+            routes
+                .clients
+                .get(client)
+                .map(|c| c.links.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        let mut out = Vec::with_capacity(links.len());
+        for host_id in links {
+            let name = self
+                .store
+                .host(&host_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|h| h.name);
+            let online = self.routes.lock().unwrap().hosts.contains_key(&host_id);
+            out.push(HostInfo {
+                host_id,
+                name,
+                online,
+            });
+        }
+        out.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+        out
     }
 
-    async fn broadcast_host_list(&self) {
-        let msg = text(&Frame::HostList {
-            hosts: self.host_list().await,
-        });
+    async fn send_host_list(&self, client: &str) {
+        let hosts = self.host_list_for(client).await;
         let routes = self.routes.lock().unwrap();
-        for c in routes.clients.values() {
-            let _ = c.tx.send(msg.clone());
+        if let Some(c) = routes.clients.get(client) {
+            let _ = c.tx.send(text(&Frame::HostList { hosts }));
         }
     }
 
-    fn send_to_client(&self, device_id: &str, frame: &Frame) -> bool {
-        let routes = self.routes.lock().unwrap();
-        match routes.clients.get(device_id) {
-            Some(p) => p.tx.send(text(frame)).is_ok(),
-            None => false,
+    /// Tell every connected client paired with `host` about its hosts.
+    async fn host_changed(&self, host: &str) {
+        let clients: Vec<String> = {
+            let routes = self.routes.lock().unwrap();
+            routes
+                .clients
+                .iter()
+                .filter(|(_, c)| c.links.contains(host))
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for c in clients {
+            self.send_host_list(&c).await;
         }
     }
 
@@ -121,25 +187,21 @@ impl<S: Store> Relay<S> {
             Ok(false) => return, // duplicate, already delivered
             Err(e) => {
                 warn!(host_id, session = %ev.session_id, "append failed: {e}");
-                let _ = tx.send(text(&Frame::error(
-                    ErrorCode::Forbidden,
-                    e.to_string(),
-                    None,
-                )));
+                let _ = tx.send(err(ErrorCode::Forbidden, e.to_string(), None));
                 return;
             }
         }
-        let frame = Frame::Event(ev.clone());
-        let msg = text(&frame);
+        let msg = text(&Frame::Event(ev.clone()));
         let mut routes = self.routes.lock().unwrap();
         let Routes { subs, clients, .. } = &mut *routes;
         if let Some(subs) = subs.get_mut(&ev.session_id) {
             for (client, sub) in subs.iter_mut() {
+                let Some(p) = clients.get(client).filter(|p| p.links.contains(host_id)) else {
+                    continue;
+                };
                 match sub {
                     Sub::Live => {
-                        if let Some(p) = clients.get(client) {
-                            let _ = p.tx.send(msg.clone());
-                        }
+                        let _ = p.tx.send(msg.clone());
                     }
                     Sub::Replaying(buf) => buf.push(ev.clone()),
                 }
@@ -148,6 +210,21 @@ impl<S: Store> Relay<S> {
     }
 
     async fn subscribe(&self, client: &str, session_id: String, after_seq: u64, tx: &Tx) {
+        match self.store.session_host(&session_id).await {
+            Ok(Some(host)) if !self.routes.lock().unwrap().linked(client, &host) => {
+                let _ = tx.send(err(
+                    ErrorCode::Forbidden,
+                    "not paired with this session's host",
+                    None,
+                ));
+                return;
+            }
+            Err(e) => {
+                let _ = tx.send(err(ErrorCode::Internal, e.to_string(), None));
+                return;
+            }
+            _ => {}
+        }
         self.routes
             .lock()
             .unwrap()
@@ -165,11 +242,7 @@ impl<S: Store> Relay<S> {
             {
                 Ok(p) => p,
                 Err(e) => {
-                    let _ = tx.send(text(&Frame::error(
-                        ErrorCode::Internal,
-                        e.to_string(),
-                        None,
-                    )));
+                    let _ = tx.send(err(ErrorCode::Internal, e.to_string(), None));
                     break;
                 }
             };
@@ -214,29 +287,142 @@ impl<S: Store> Relay<S> {
         }
     }
 
+    async fn on_pair_result(&self, host_id: &str, mut r: PairResult, tx: &Tx) {
+        let pending = self.routes.lock().unwrap().pending_pairs.remove(&r.to);
+        let Some((pending_host, pairing_id)) = pending.filter(|(h, _)| h == host_id) else {
+            let _ = tx.send(err(
+                ErrorCode::NotFound,
+                "no pair request from that device",
+                None,
+            ));
+            return;
+        };
+        let _ = pending_host;
+        r.host_id = Some(host_id.to_string());
+        if r.accepted {
+            if let Err(e) = self.store.link(host_id, &r.to).await {
+                let _ = tx.send(err(ErrorCode::Internal, e.to_string(), None));
+                return;
+            }
+            let _ = self.store.close_pairing(&pairing_id).await;
+            if let Some(c) = self.routes.lock().unwrap().clients.get_mut(&r.to) {
+                c.links.insert(host_id.to_string());
+            }
+            info!(host_id, client = %r.to, "paired");
+        }
+        let to = r.to.clone();
+        let accepted = r.accepted;
+        if let Some(c) = self.routes.lock().unwrap().clients.get(&to) {
+            let _ = c.tx.send(text(&Frame::PairResult(r)));
+        }
+        if accepted {
+            self.send_host_list(&to).await;
+        }
+    }
+
+    async fn on_put_envelopes(&self, host_id: &str, envelopes: Vec<KeyEnvelope>, tx: &Tx) {
+        // Only for devices paired with this host.
+        let mut by_device: HashMap<String, Vec<KeyEnvelope>> = HashMap::new();
+        for e in envelopes {
+            by_device.entry(e.device_id.clone()).or_default().push(e);
+        }
+        for (device, envs) in by_device {
+            let linked = match self.store.linked_hosts(&device).await {
+                Ok(hosts) => hosts.iter().any(|h| h == host_id),
+                Err(e) => {
+                    let _ = tx.send(err(ErrorCode::Internal, e.to_string(), None));
+                    continue;
+                }
+            };
+            if !linked {
+                debug!(host_id, device, "envelopes for an unpaired device dropped");
+                continue;
+            }
+            if let Err(e) = self.store.put_envelopes(host_id, &envs).await {
+                let _ = tx.send(err(ErrorCode::Internal, e.to_string(), None));
+                continue;
+            }
+            if let Some(c) = self.routes.lock().unwrap().clients.get(&device) {
+                let _ = c.tx.send(text(&Frame::Envelopes {
+                    host_id: host_id.into(),
+                    envelopes: envs,
+                }));
+            }
+        }
+    }
+
     async fn handle_host_frame(&self, host_id: &str, frame: Frame, tx: &Tx) {
         match frame {
             Frame::Event(ev) => self.on_event(host_id, ev, tx).await,
             Frame::Response(r) => {
-                let to = r.to.clone();
-                if !self.send_to_client(&to, &Frame::Response(r)) {
-                    debug!(to, "response for a client that is gone");
+                let routes = self.routes.lock().unwrap();
+                match routes
+                    .clients
+                    .get(&r.to)
+                    .filter(|c| c.links.contains(host_id))
+                {
+                    Some(c) => {
+                        let _ = c.tx.send(text(&Frame::Response(r)));
+                    }
+                    None => debug!(to = %r.to, "response for a client that is gone or unpaired"),
                 }
             }
             Frame::HostEvent(mut he) => {
                 he.host_id = Some(host_id.to_string());
                 let msg = text(&Frame::HostEvent(he));
                 let routes = self.routes.lock().unwrap();
-                for c in routes.clients.values() {
+                for c in routes
+                    .clients
+                    .values()
+                    .filter(|c| c.links.contains(host_id))
+                {
                     let _ = c.tx.send(msg.clone());
                 }
             }
+            Frame::PairOffer { pairing_id } => {
+                if !valid_pairing_id(&pairing_id) {
+                    let _ = tx.send(err(
+                        ErrorCode::BadFrame,
+                        "pairing id must be 6 characters",
+                        None,
+                    ));
+                    return;
+                }
+                match self
+                    .store
+                    .open_pairing(&pairing_id, host_id, PAIRING_TTL)
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = tx.send(text(&Frame::PairOpen {
+                            pairing_id,
+                            expires_in_secs: PAIRING_TTL.as_secs(),
+                        }));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(err(ErrorCode::Forbidden, e.to_string(), None));
+                    }
+                }
+            }
+            Frame::PairResult(r) => self.on_pair_result(host_id, r, tx).await,
+            Frame::PutEnvelopes { envelopes } => {
+                self.on_put_envelopes(host_id, envelopes, tx).await
+            }
+            Frame::Unlink { device_id } => {
+                let _ = self.store.unlink(host_id, &device_id).await;
+                let _ = self.store.delete_envelopes(host_id, &device_id).await;
+                if let Some(c) = self.routes.lock().unwrap().clients.get_mut(&device_id) {
+                    c.links.remove(host_id);
+                }
+                self.send_host_list(&device_id).await;
+                info!(host_id, device_id, "unlinked");
+            }
             other => {
-                let _ = tx.send(text(&Frame::error(
+                let _ = tx.send(err(
                     ErrorCode::BadFrame,
                     format!("hosts may not send {}", frame_name(&other)),
                     None,
-                )));
+                ));
             }
         }
     }
@@ -246,20 +432,22 @@ impl<S: Store> Relay<S> {
             Frame::Request(mut r) => {
                 r.from = Some(client.to_string());
                 let req_id = r.req_id.clone();
-                let delivered = {
-                    let routes = self.routes.lock().unwrap();
-                    routes
-                        .hosts
-                        .get(&r.host_id)
-                        .map(|h| h.tx.send(text(&Frame::Request(r))).is_ok())
-                        .unwrap_or(false)
-                };
-                if !delivered {
-                    let _ = tx.send(text(&Frame::error(
-                        ErrorCode::HostOffline,
-                        "host is offline",
+                let routes = self.routes.lock().unwrap();
+                if !routes.linked(client, &r.host_id) {
+                    let _ = tx.send(err(
+                        ErrorCode::Forbidden,
+                        "not paired with this host",
                         Some(req_id),
-                    )));
+                    ));
+                    return;
+                }
+                let delivered = routes
+                    .hosts
+                    .get(&r.host_id)
+                    .map(|h| h.tx.send(text(&Frame::Request(r))).is_ok())
+                    .unwrap_or(false);
+                if !delivered {
+                    let _ = tx.send(err(ErrorCode::HostOffline, "host is offline", Some(req_id)));
                 }
             }
             Frame::Subscribe {
@@ -267,52 +455,109 @@ impl<S: Store> Relay<S> {
                 after_seq,
             } => self.subscribe(client, session_id, after_seq, tx).await,
             Frame::Unsubscribe { session_id } => self.unsubscribe(client, &session_id),
+            Frame::PairRequest(mut p) => self.on_pair_request(client, &mut p, tx).await,
+            Frame::GetEnvelopes { host_id } => {
+                if !self.routes.lock().unwrap().linked(client, &host_id) {
+                    let _ = tx.send(err(ErrorCode::Forbidden, "not paired with this host", None));
+                    return;
+                }
+                match self.store.envelopes(&host_id, client).await {
+                    Ok(envelopes) => {
+                        let _ = tx.send(text(&Frame::Envelopes { host_id, envelopes }));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(err(ErrorCode::Internal, e.to_string(), None));
+                    }
+                }
+            }
             other => {
-                let _ = tx.send(text(&Frame::error(
+                let _ = tx.send(err(
                     ErrorCode::BadFrame,
                     format!("clients may not send {}", frame_name(&other)),
                     None,
-                )));
+                ));
             }
         }
     }
 
-    fn register(&self, role: Role, device_id: &str, conn: u64, tx: Tx) {
-        let mut routes = self.routes.lock().unwrap();
-        let map = match role {
-            Role::Host => &mut routes.hosts,
-            Role::Client => &mut routes.clients,
+    async fn on_pair_request(&self, client: &str, p: &mut PairRequest, tx: &Tx) {
+        let id = p.pairing_id.to_ascii_uppercase();
+        let host = match self.store.pairing_host(&id).await {
+            Ok(Some(h)) => h,
+            Ok(None) => {
+                let _ = tx.send(err(
+                    ErrorCode::NotFound,
+                    "no open pairing with that code",
+                    None,
+                ));
+                return;
+            }
+            Err(e) => {
+                let _ = tx.send(err(ErrorCode::Internal, e.to_string(), None));
+                return;
+            }
         };
-        if let Some(old) = map.insert(device_id.to_string(), Peer { conn, tx }) {
-            // A device reconnected before its old socket timed out.
-            let _ = old.tx.send(Message::Close(None));
+        p.from = Some(client.to_string());
+        p.pairing_id = id.clone();
+        let mut routes = self.routes.lock().unwrap();
+        let Some(h) = routes.hosts.get(&host) else {
+            let _ = tx.send(err(
+                ErrorCode::HostOffline,
+                "the host showing that code is offline",
+                None,
+            ));
+            return;
+        };
+        let _ = h.tx.send(text(&Frame::PairRequest(p.clone())));
+        routes.pending_pairs.insert(client.to_string(), (host, id));
+    }
+
+    fn register(&self, role: Role, device_id: &str, conn: u64, tx: Tx, links: HashSet<String>) {
+        let mut routes = self.routes.lock().unwrap();
+        let old = match role {
+            Role::Host => routes
+                .hosts
+                .insert(device_id.to_string(), HostPeer { conn, tx })
+                .map(|p| p.tx),
+            Role::Client => routes
+                .clients
+                .insert(device_id.to_string(), ClientPeer { conn, tx, links })
+                .map(|p| p.tx),
+        };
+        if let Some(old) = old {
+            // The device reconnected before its old socket timed out.
+            let _ = old.send(Message::Close(None));
         }
     }
 
     /// Returns true if this connection was still the registered one.
     fn unregister(&self, role: Role, device_id: &str, conn: u64) -> bool {
         let mut routes = self.routes.lock().unwrap();
-        let map = match role {
-            Role::Host => &mut routes.hosts,
-            Role::Client => &mut routes.clients,
+        let current = match role {
+            Role::Host => routes.hosts.get(device_id).is_some_and(|p| p.conn == conn),
+            Role::Client => routes
+                .clients
+                .get(device_id)
+                .is_some_and(|p| p.conn == conn),
         };
-        if map.get(device_id).is_some_and(|p| p.conn == conn) {
-            map.remove(device_id);
-            if role == Role::Client {
+        if !current {
+            return false;
+        }
+        match role {
+            Role::Host => {
+                routes.hosts.remove(device_id);
+            }
+            Role::Client => {
+                routes.clients.remove(device_id);
+                routes.pending_pairs.remove(device_id);
                 routes.subs.retain(|_, m| {
                     m.remove(device_id);
                     !m.is_empty()
                 });
             }
-            true
-        } else {
-            false
         }
+        true
     }
-}
-
-fn text(frame: &Frame) -> Message {
-    Message::Text(frame.to_json().into())
 }
 
 fn frame_name(f: &Frame) -> &'static str {
@@ -327,6 +572,14 @@ fn frame_name(f: &Frame) -> &'static str {
         Frame::Subscribe { .. } => "subscribe",
         Frame::Unsubscribe { .. } => "unsubscribe",
         Frame::Replayed { .. } => "replayed",
+        Frame::PairOffer { .. } => "pair_offer",
+        Frame::PairOpen { .. } => "pair_open",
+        Frame::PairRequest(_) => "pair_request",
+        Frame::PairResult(_) => "pair_result",
+        Frame::PutEnvelopes { .. } => "put_envelopes",
+        Frame::GetEnvelopes { .. } => "get_envelopes",
+        Frame::Envelopes { .. } => "envelopes",
+        Frame::Unlink { .. } => "unlink",
         Frame::Error { .. } => "error",
     }
 }
@@ -340,6 +593,20 @@ async fn ws_handler<S: Store>(
         .on_upgrade(move |socket| serve_socket(relay, socket))
 }
 
+fn secret_hash(hello: &Hello) -> Result<Option<[u8; 32]>, String> {
+    let Some(s) = &hello.device_secret else {
+        return Ok(None);
+    };
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(s)
+        .map_err(|_| "device_secret must be base64".to_string())?;
+    if bytes.len() < 16 {
+        return Err("device_secret is too short".into());
+    }
+    Ok(Some(Sha256::digest(&bytes).into()))
+}
+
 async fn serve_socket<S: Store>(relay: Arc<Relay<S>>, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
 
@@ -349,64 +616,78 @@ async fn serve_socket<S: Store>(relay: Arc<Relay<S>>, socket: WebSocket) {
             Ok(Frame::Hello(h)) => h,
             _ => {
                 let _ = sink
-                    .send(text(&Frame::error(
-                        ErrorCode::BadFrame,
-                        "expected hello",
-                        None,
-                    )))
+                    .send(err(ErrorCode::BadFrame, "expected hello", None))
                     .await;
                 return;
             }
         },
         _ => return,
     };
-    if let Err(msg) = check_hello(&relay.config, &hello) {
-        let code = if msg.contains("token") {
-            ErrorCode::Unauthorized
-        } else {
-            ErrorCode::BadFrame
-        };
-        let _ = sink.send(text(&Frame::error(code, msg, None))).await;
+    if let Err((code, msg)) = check_hello(&relay.config, &hello) {
+        let _ = sink.send(err(code, msg, None)).await;
         return;
     }
+    let hash = match secret_hash(&hello) {
+        Ok(h) => h,
+        Err(msg) => {
+            let _ = sink.send(err(ErrorCode::BadFrame, msg, None)).await;
+            return;
+        }
+    };
     let Hello {
         role,
         device_id,
         name,
         ..
     } = hello;
+    if let Err(e) = relay
+        .store
+        .check_device(&device_id, role, hash, name.as_deref())
+        .await
+    {
+        let code = match e {
+            store::StoreError::Backend(_) => ErrorCode::Internal,
+            _ => ErrorCode::Unauthorized,
+        };
+        let _ = sink.send(err(code, e.to_string(), None)).await;
+        return;
+    }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
     let conn = relay
         .next_conn
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    let session_heads = if role == Role::Host {
-        if let Err(e) = relay.store.upsert_host(&device_id, name.as_deref()).await {
-            warn!("upsert_host: {e}");
-        }
-        relay
-            .store
-            .session_heads(&device_id)
-            .await
-            .unwrap_or_default()
-    } else {
-        Default::default()
+    let (session_heads, links) = match role {
+        Role::Host => (
+            relay
+                .store
+                .session_heads(&device_id)
+                .await
+                .unwrap_or_default(),
+            HashSet::new(),
+        ),
+        Role::Client => (
+            Default::default(),
+            relay
+                .store
+                .linked_hosts(&device_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+        ),
     };
     let _ = tx.send(text(&Frame::Welcome(Welcome {
         device_id: device_id.clone(),
         relay_version: env!("CARGO_PKG_VERSION").into(),
         session_heads,
     })));
-    relay.register(role, &device_id, conn, tx.clone());
+    relay.register(role, &device_id, conn, tx.clone(), links);
     info!(?role, device_id, conn, "connected");
     match role {
-        Role::Host => relay.broadcast_host_list().await,
-        Role::Client => {
-            let _ = tx.send(text(&Frame::HostList {
-                hosts: relay.host_list().await,
-            }));
-        }
+        Role::Host => relay.host_changed(&device_id).await,
+        Role::Client => relay.send_host_list(&device_id).await,
     }
 
     // Writer: drains the channel and pings.
@@ -443,11 +724,7 @@ async fn serve_socket<S: Store>(relay: Arc<Relay<S>>, socket: WebSocket) {
                     Role::Client => relay.handle_client_frame(&device_id, frame, &tx).await,
                 },
                 Err(e) => {
-                    let _ = tx.send(text(&Frame::error(
-                        ErrorCode::BadFrame,
-                        e.to_string(),
-                        None,
-                    )));
+                    let _ = tx.send(err(ErrorCode::BadFrame, e.to_string(), None));
                 }
             },
             Message::Close(_) => break,
@@ -459,29 +736,30 @@ async fn serve_socket<S: Store>(relay: Arc<Relay<S>>, socket: WebSocket) {
     let was_current = relay.unregister(role, &device_id, conn);
     info!(?role, device_id, conn, "disconnected");
     if role == Role::Host && was_current {
-        relay.broadcast_host_list().await;
+        relay.host_changed(&device_id).await;
     }
 }
 
-fn check_hello(config: &Config, hello: &Hello) -> Result<(), String> {
+fn check_hello(config: &Config, hello: &Hello) -> Result<(), (ErrorCode, String)> {
     if hello.protocol != PROTOCOL_VERSION {
-        return Err(format!(
-            "protocol {} not supported, relay speaks {PROTOCOL_VERSION}",
-            hello.protocol
+        return Err((
+            ErrorCode::BadFrame,
+            format!(
+                "protocol {} not supported, relay speaks {PROTOCOL_VERSION}",
+                hello.protocol
+            ),
         ));
     }
     if hello.device_id.is_empty() || hello.device_id.len() > 128 {
-        return Err("device_id must be 1 to 128 characters".into());
+        return Err((
+            ErrorCode::BadFrame,
+            "device_id must be 1 to 128 characters".into(),
+        ));
     }
     if let Some(want) = &config.token
         && hello.token.as_deref() != Some(want.as_str())
     {
-        return Err("bad or missing token".into());
+        return Err((ErrorCode::Unauthorized, "bad or missing token".into()));
     }
     Ok(())
-}
-
-/// Kept for callers that want a set of the hosts currently online.
-pub fn online_hosts<S: Store>(relay: &Relay<S>) -> HashSet<String> {
-    relay.routes.lock().unwrap().hosts.keys().cloned().collect()
 }
