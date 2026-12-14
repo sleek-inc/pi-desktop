@@ -17,7 +17,12 @@ model?: string,
  * settings: load them (`true`) or ignore them (`false`). Remembered
  * per project. Without it the host asks with a `needs_trust` error.
  */
-trust?: boolean, } | { "op": "resume_session", session_id: string, } | { "op": "rpc", session_id: string, command: Record<string, unknown>, } | { "op": "ui_response", session_id: string, response: Record<string, unknown>, } | { "op": "stop_session", session_id: string, } | { "op": "get_diff", session_id: string, } | { "op": "finish_session", session_id: string, action: FinishAction, 
+trust?: boolean, 
+/**
+ * Start from this GitHub pull request's head instead of the base
+ * branch. The session's diff is against the PR's merge base.
+ */
+pull_request?: number, } | { "op": "list_pull_requests", project_id: string, } | { "op": "resume_session", session_id: string, } | { "op": "rpc", session_id: string, command: Record<string, unknown>, } | { "op": "ui_response", session_id: string, response: Record<string, unknown>, } | { "op": "stop_session", session_id: string, } | { "op": "get_diff", session_id: string, } | { "op": "finish_session", session_id: string, action: FinishAction, 
 /**
  * Commit message for uncommitted changes.
  */

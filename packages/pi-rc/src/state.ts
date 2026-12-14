@@ -19,6 +19,8 @@ export interface SessionRecord {
   created: number;
   modified: number;
   firstMessage?: string;
+  /** GitHub pull request the worktree started from. */
+  pullRequest?: number;
   /** Last seq this host assigned in the session's log. */
   seq: number;
 }

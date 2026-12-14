@@ -56,6 +56,7 @@ export function statusLines(sup: Supervisor, link: RelayLink, relayUrl: string, 
       `  ${st.accent(st.bold(formatCode(link.pairing.code)))}  ${st.dim(
         left === undefined ? "waiting for relay" : left > 0 ? `${left} min left` : "expired: press p",
       )}`,
+      st.dim(`  or open ${link.pairingUrl()}`),
       "",
     );
   }

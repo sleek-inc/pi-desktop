@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod links;
 mod transcript;
 
 use gpui_kit::*;
@@ -16,26 +17,41 @@ fn main() {
         .expect("tokio runtime");
     let handle = runtime.handle().clone();
 
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1200.), px(780.)),
-                    cx,
-                ))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Pi Desktop".into()),
-                    ..Default::default()
-                }),
+    // pidesktop:// links: one on the command line (Linux and Windows open the
+    // app with it), more from the OS while running (macOS).
+    let (links_tx, links_rx) = tokio::sync::mpsc::unbounded_channel();
+    for arg in std::env::args()
+        .skip(1)
+        .filter(|a| a.starts_with("pidesktop://"))
+    {
+        let _ = links_tx.send(arg);
+    }
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    app.on_open_urls(move |urls| {
+        for u in urls {
+            let _ = links_tx.send(u);
+        }
+    });
+    let mut links_rx = Some(links_rx);
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1200.), px(780.)),
+                cx,
+            ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Pi Desktop".into()),
                 ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| app::AppView::new(handle.clone(), window, cx))
-            })
-            .detach_and_log_err(cx);
-        });
+            }),
+            ..Default::default()
+        };
+        let links = links_rx.take().expect("one window");
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| app::AppView::new(handle.clone(), links, window, cx))
+        })
+        .detach_and_log_err(cx);
+    });
     drop(runtime);
 }

@@ -8,6 +8,8 @@ import {
   branchDiff,
   commitAll,
   createWorktree,
+  fetchPullRequest,
+  listPullRequests,
   mergeInto,
   pushBranch,
   lockedWorktrees,
@@ -417,6 +419,8 @@ export class Supervisor {
       case "stop_session":
         await this.stopSession(this.session(req.session_id));
         return this.summary(this.session(req.session_id));
+      case "list_pull_requests":
+        return listPullRequests(this.project(req.project_id).dir);
       case "get_diff":
         return this.getDiff(this.session(req.session_id));
       case "finish_session":
@@ -493,17 +497,35 @@ export class Supervisor {
       modified: now,
       seq: 0,
     };
+    if (req.pull_request && !project.git) throw new Error(`${project.name} isn't a git repository`);
     if (project.git) {
       const base = await resolveBase(project.dir, req.base ?? "default");
-      const wtName = req.name ?? (req.prompt ? req.prompt.split(/\s+/).slice(0, 5).join(" ") : `session ${id.slice(0, 8)}`);
+      let start: string | undefined;
+      let diffBase = base;
+      if (req.pull_request) {
+        const pr = await fetchPullRequest(project.dir, req.pull_request, base);
+        start = pr.head;
+        diffBase = pr.mergeBase;
+      }
+      const wtName =
+        req.name ??
+        (req.pull_request
+          ? `pr ${req.pull_request}`
+          : req.prompt
+            ? req.prompt.split(/\s+/).slice(0, 5).join(" ")
+            : `session ${id.slice(0, 8)}`);
       const wt = await createWorktree({
         repo: project.dir,
         worktreesRoot: join(this.root, WORKTREES_DIR),
         project: project.name,
         name: wtName,
-        base,
+        base: diffBase,
         lockReason: LOCK_PREFIX + id,
+        start,
       });
+      // Diffs compare against the merge base; merges and pushes target the base branch.
+      wt.base = base;
+      if (req.pull_request) rec.pullRequest = req.pull_request;
       rec.cwd = wt.path;
       rec.worktree = wt;
       this.note(`${project.name}: worktree ${wt.branch} from ${base}`);

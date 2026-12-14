@@ -361,6 +361,51 @@ async fn mongo_store() {
     };
     let db = format!("pi_relay_test_{}", std::process::id());
     let store = MongoStore::connect(&uri, Some(&db)).await.unwrap();
+    // Accounts.
+    let a = store.account_by_email("dana@example.com").await.unwrap();
+    assert_eq!(store.account_by_email("dana@example.com").await.unwrap(), a);
+    assert_eq!(a.plan, "free");
+    store.create_token(&a.user_id, [1; 32]).await.unwrap();
+    assert_eq!(
+        store
+            .account_for_token([1; 32])
+            .await
+            .unwrap()
+            .unwrap()
+            .user_id,
+        a.user_id
+    );
+    assert!(store.account_for_token([2; 32]).await.unwrap().is_none());
+    let gh = store
+        .account_by_github(42, "dana", Some("dana@example.com"))
+        .await
+        .unwrap();
+    assert_eq!(
+        gh.user_id, a.user_id,
+        "GitHub sign-in joins the email account"
+    );
+    assert!(store.set_plan("dana@example.com", "pro").await.unwrap());
+    assert_eq!(
+        store
+            .account_for_token([1; 32])
+            .await
+            .unwrap()
+            .unwrap()
+            .plan,
+        "pro"
+    );
+    store
+        .create_login("dana@example.com", [3; 32], Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.take_login([3; 32]).await.unwrap().as_deref(),
+        Some("dana@example.com")
+    );
+    assert!(
+        store.take_login([3; 32]).await.unwrap().is_none(),
+        "links work once"
+    );
     full_flow(store).await;
     let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
     client.database(&db).drop().await.unwrap();
@@ -372,6 +417,7 @@ async fn pairing_errors_and_token() {
         MemoryStore::new(),
         Config {
             token: Some("t0k".into()),
+            hosted: None,
         },
     )
     .await;
@@ -425,4 +471,130 @@ async fn pairing_errors_and_token() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn hosted_accounts() {
+    use pi_relay::hosted::HostedConfig;
+    use sha2::{Digest, Sha256};
+    let store = MemoryStore::new();
+    let alice = store.account_by_email("alice@example.com").await.unwrap();
+    let bob = store.account_by_email("bob@example.com").await.unwrap();
+    store
+        .create_token(&alice.user_id, Sha256::digest(b"tok-a").into())
+        .await
+        .unwrap();
+    store
+        .create_token(&bob.user_id, Sha256::digest(b"tok-b").into())
+        .await
+        .unwrap();
+
+    let relay = Relay::new(
+        store,
+        Config {
+            token: None,
+            hosted: Some(HostedConfig {
+                public_url: "http://relay.test".into(),
+                retention_days: HostedConfig::parse_retention("free=7").unwrap(),
+                ..Default::default()
+            }),
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, relay.router()).await.unwrap() });
+    let url = format!("ws://{addr}/ws");
+
+    // No token, or an unknown one: refused, pointing at the sign-in page.
+    let (_, f) = connect(&url, Role::Host, "h1", SECRET_A, None).await;
+    assert!(
+        matches!(&f, Frame::Error { code: ErrorCode::Unauthorized, message, .. } if message.contains("/login"))
+    );
+    let (_, f) = connect(&url, Role::Host, "h1", SECRET_A, Some("nope")).await;
+    assert!(matches!(
+        f,
+        Frame::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+
+    // Same account pairs.
+    let (mut host, f) = connect(&url, Role::Host, "h1", SECRET_A, Some("tok-a")).await;
+    assert!(matches!(f, Frame::Welcome(_)));
+    let (mut client, _) = connect(&url, Role::Client, "c1", SECRET_A, Some("tok-a")).await;
+    let _ = recv(&mut client).await;
+    pair(&mut host, &mut client, "h1", "c1", "ABC123").await;
+
+    // Another account can't use the host's code, or take over its devices.
+    let (mut other, _) = connect(&url, Role::Client, "c2", SECRET_A, Some("tok-b")).await;
+    let _ = recv(&mut other).await;
+    send(
+        &mut host,
+        &Frame::PairOffer {
+            pairing_id: "XYZ789".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_skip_list(&mut host).await,
+        Frame::PairOpen { .. }
+    ));
+    send(
+        &mut other,
+        &Frame::PairRequest(PairRequest {
+            pairing_id: "XYZ789".into(),
+            from: None,
+            name: "x".into(),
+            public_key: "pk".into(),
+            mac: "m".into(),
+        }),
+    )
+    .await;
+    assert!(matches!(
+        recv(&mut other).await,
+        Frame::Error {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    ));
+    let (_, f) = connect(&url, Role::Client, "c1", SECRET_A, Some("tok-b")).await;
+    assert!(matches!(
+        f,
+        Frame::Error {
+            code: ErrorCode::Unauthorized,
+            ..
+        }
+    ));
+
+    // The sign-in pages answer.
+    let http = reqwest::Client::new();
+    let page = http
+        .get(format!("http://{addr}/login"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("Email me a link"));
+    let sent = http
+        .post(format!("http://{addr}/auth/email"))
+        .form(&[("email", "carol@example.com")])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sent.contains("Check your email"));
+    let bad = http
+        .get(format!("http://{addr}/auth/email/verify?t=nope"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(bad.contains("expired"));
 }

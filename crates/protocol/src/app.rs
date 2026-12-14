@@ -63,6 +63,15 @@ pub enum AppRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         trust: Option<bool>,
+        /// Start from this GitHub pull request's head instead of the base
+        /// branch. The session's diff is against the PR's merge base.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pull_request: Option<u32>,
+    },
+    /// Open pull requests of a project, through the GitHub CLI on the host.
+    ListPullRequests {
+        project_id: String,
     },
     /// Start pi again for a session that is not running.
     ResumeSession {
@@ -135,6 +144,15 @@ pub struct SessionDiff {
     pub commits: u32,
     pub branch: String,
     pub base: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PullRequestInfo {
+    pub number: u32,
+    pub title: String,
+    pub author: String,
+    pub branch: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -272,6 +290,7 @@ mod tests {
                 base: None,
                 model: None,
                 trust: None,
+                pull_request: None,
             }
         );
     }

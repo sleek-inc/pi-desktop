@@ -230,3 +230,37 @@ describe("supervisor", () => {
     assert.equal(sup.sessions().find((s) => s.id === notes.id)!.head_seq, 1000);
   });
 });
+
+describe("pull requests", () => {
+  it("starts a worktree from a pull request head", async () => {
+    const proot = mkdtempSync(join(tmpdir(), "pi-rc-pr-"));
+    try {
+      const repo = join(proot, "app");
+      makeRepo(repo, true);
+      const origin = repo + ".git-origin";
+      // A PR ref on the origin, as GitHub keeps them.
+      sh(repo, "checkout", "-q", "-b", "feature");
+      writeFileSync(join(repo, "feature.txt"), "from the PR\n");
+      sh(repo, "add", "feature.txt");
+      sh(repo, "commit", "-q", "-m", "feature");
+      sh(repo, "push", "-q", "origin", "HEAD:refs/pull/7/head");
+      sh(repo, "checkout", "-q", "main");
+
+      const sup = new Supervisor({ root: proot, pi: { cmd: process.execPath, args: [fakePi] } });
+      await sup.init();
+      const r = await sup.handle({ op: "start_session", project_id: sup.projects.find((p) => p.name === "app")!.id, pull_request: 7 });
+      assert.equal(r.ok, true, r.error);
+      const s = r.data as SessionSummary;
+      assert.equal(s.branch, "pi/pr-7");
+      const wt = join(proot, ".pi-worktrees", "app", "pr-7");
+      assert.equal(readFileSync(join(wt, "feature.txt"), "utf8"), "from the PR\n");
+      const d = await sup.handle({ op: "get_diff", session_id: s.id });
+      const diff = d.data as { files: number; base: string };
+      assert.equal(diff.files, 1, "the PR's own change shows against its merge base");
+      assert.equal(diff.base, "origin/main");
+      await sup.stopAll();
+    } finally {
+      rmSync(proot, { recursive: true, force: true });
+    }
+  });
+});

@@ -9,7 +9,7 @@
 //! * `session_events` the logs, unique on `(session_id, seq)`; bodies sealed
 //! * `key_envelopes`  wrapped keys, one per `(host, device, kid)`
 
-use crate::store::{HostRecord, Store, StoreError};
+use crate::store::{Account, HostRecord, Store, StoreError, new_id};
 use futures_util::TryStreamExt;
 use mongodb::bson::{Binary, DateTime, Document, doc, spec::BinarySubtype};
 use mongodb::error::{ErrorKind, WriteFailure};
@@ -37,6 +37,9 @@ struct EventDoc {
     kind: EventKind,
     ts: i64,
     body: Payload,
+    /// When a hosted relay may forget the event (TTL index).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expire_at: Option<DateTime>,
 }
 
 impl From<EventDoc> for Event {
@@ -105,6 +108,47 @@ impl MongoStore {
             .create_index(plain(doc! {"host_id": 1, "device_id": 1}))
             .await
             .map_err(backend)?;
+        self.events
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {"expire_at": 1})
+                    .options(
+                        IndexOptions::builder()
+                            .expire_after(Duration::from_secs(0))
+                            .sparse(true)
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await
+            .map_err(backend)?;
+        let sparse_unique = |keys: Document| {
+            IndexModel::builder()
+                .keys(keys)
+                .options(IndexOptions::builder().unique(true).sparse(true).build())
+                .build()
+        };
+        self.coll("users")
+            .create_index(sparse_unique(doc! {"email": 1}))
+            .await
+            .map_err(backend)?;
+        self.coll("users")
+            .create_index(sparse_unique(doc! {"github_id": 1}))
+            .await
+            .map_err(backend)?;
+        self.coll("logins")
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {"expires_at": 1})
+                    .options(
+                        IndexOptions::builder()
+                            .expire_after(Duration::from_secs(0))
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await
+            .map_err(backend)?;
         self.coll("pairings")
             .create_index(
                 IndexModel::builder()
@@ -161,6 +205,29 @@ impl MongoStore {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn account_from(d: &Document) -> Account {
+    Account {
+        user_id: d.get_str("_id").unwrap_or_default().to_string(),
+        email: d.get_str("email").ok().map(str::to_string),
+        plan: d.get_str("plan").unwrap_or("free").to_string(),
+    }
+}
+
+impl MongoStore {
+    async fn account_by_id(&self, user_id: &str) -> Result<Option<Account>, StoreError> {
+        Ok(self
+            .coll("users")
+            .find_one(doc! {"_id": user_id})
+            .await
+            .map_err(backend)?
+            .map(|d| account_from(&d)))
+    }
+}
+
 fn role_str(r: Role) -> &'static str {
     match r {
         Role::Host => "host",
@@ -175,6 +242,7 @@ impl Store for MongoStore {
         role: Role,
         secret_hash: Option<[u8; 32]>,
         name: Option<&str>,
+        user_id: Option<&str>,
     ) -> Result<(), StoreError> {
         let devices = self.coll("devices");
         let hash = secret_hash.map(|h| Binary {
@@ -197,6 +265,9 @@ impl Store for MongoStore {
                 if let Some(n) = name {
                     d.insert("name", n);
                 }
+                if let Some(u) = user_id {
+                    d.insert("user_id", u);
+                }
                 match devices.insert_one(d).await {
                     Ok(_) => return Ok(()),
                     Err(e) if is_duplicate(&e) => continue,
@@ -205,6 +276,9 @@ impl Store for MongoStore {
             };
             if d.get_str("role").ok() != Some(role_str(role)) {
                 return Err(StoreError::WrongRole(device_id.into()));
+            }
+            if d.get_str("user_id").ok() != user_id {
+                return Err(StoreError::WrongAccount(device_id.into()));
             }
             let stored = d.get_binary_generic("secret_hash").ok().cloned();
             if let Some(stored) = &stored
@@ -228,6 +302,139 @@ impl Store for MongoStore {
             return Ok(());
         }
         Err(backend("device registration raced twice"))
+    }
+
+    async fn device_user(&self, device_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .coll("devices")
+            .find_one(doc! {"_id": device_id})
+            .await
+            .map_err(backend)?
+            .and_then(|d| d.get_str("user_id").ok().map(str::to_string)))
+    }
+
+    async fn account_for_token(&self, token_hash: [u8; 32]) -> Result<Option<Account>, StoreError> {
+        let id = hex(&token_hash);
+        let Some(t) = self
+            .coll("account_tokens")
+            .find_one(doc! {"_id": &id})
+            .await
+            .map_err(backend)?
+        else {
+            return Ok(None);
+        };
+        let Ok(user) = t.get_str("user_id") else {
+            return Ok(None);
+        };
+        let _ = self
+            .coll("account_tokens")
+            .update_one(
+                doc! {"_id": &id},
+                doc! {"$set": {"used_at": DateTime::now()}},
+            )
+            .await;
+        self.account_by_id(user).await
+    }
+
+    async fn create_token(&self, user_id: &str, token_hash: [u8; 32]) -> Result<(), StoreError> {
+        self.coll("account_tokens")
+            .insert_one(
+                doc! {"_id": hex(&token_hash), "user_id": user_id, "created_at": DateTime::now()},
+            )
+            .await
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    async fn create_login(
+        &self,
+        email: &str,
+        login_hash: [u8; 32],
+        ttl: Duration,
+    ) -> Result<(), StoreError> {
+        let expires =
+            DateTime::from_millis(DateTime::now().timestamp_millis() + ttl.as_millis() as i64);
+        self.coll("logins")
+            .insert_one(doc! {"_id": hex(&login_hash), "email": email, "expires_at": expires})
+            .await
+            .map_err(backend)?;
+        Ok(())
+    }
+
+    async fn take_login(&self, login_hash: [u8; 32]) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .coll("logins")
+            .find_one_and_delete(
+                doc! {"_id": hex(&login_hash), "expires_at": {"$gt": DateTime::now()}},
+            )
+            .await
+            .map_err(backend)?
+            .and_then(|d| d.get_str("email").ok().map(str::to_string)))
+    }
+
+    async fn account_by_email(&self, email: &str) -> Result<Account, StoreError> {
+        let users = self.coll("users");
+        let res = users
+            .update_one(
+                doc! {"email": email},
+                doc! {"$setOnInsert": {"_id": new_id(), "plan": "free", "created_at": DateTime::now()}},
+            )
+            .upsert(true)
+            .await;
+        if let Err(e) = res
+            && !is_duplicate(&e)
+        {
+            return Err(backend(e));
+        }
+        let d = users
+            .find_one(doc! {"email": email})
+            .await
+            .map_err(backend)?
+            .ok_or_else(|| backend("user vanished"))?;
+        Ok(account_from(&d))
+    }
+
+    async fn account_by_github(
+        &self,
+        github_id: i64,
+        login: &str,
+        email: Option<&str>,
+    ) -> Result<Account, StoreError> {
+        let users = self.coll("users");
+        if let Some(d) = users
+            .find_one(doc! {"github_id": github_id})
+            .await
+            .map_err(backend)?
+        {
+            return Ok(account_from(&d));
+        }
+        // Reuse an account that signed in by email with the same address.
+        if let Some(e) = email
+            && let Some(d) = users
+                .find_one_and_update(
+                    doc! {"email": e},
+                    doc! {"$set": {"github_id": github_id, "github_login": login}},
+                )
+                .await
+                .map_err(backend)?
+        {
+            return Ok(account_from(&d));
+        }
+        let mut d = doc! {"_id": new_id(), "github_id": github_id, "github_login": login, "plan": "free", "created_at": DateTime::now()};
+        if let Some(e) = email {
+            d.insert("email", e);
+        }
+        users.insert_one(&d).await.map_err(backend)?;
+        Ok(account_from(&d))
+    }
+
+    async fn set_plan(&self, email: &str, plan: &str) -> Result<bool, StoreError> {
+        let r = self
+            .coll("users")
+            .update_one(doc! {"email": email}, doc! {"$set": {"plan": plan}})
+            .await
+            .map_err(backend)?;
+        Ok(r.matched_count > 0)
     }
 
     async fn host(&self, host_id: &str) -> Result<Option<HostRecord>, StoreError> {
@@ -377,7 +584,12 @@ impl Store for MongoStore {
         Ok(())
     }
 
-    async fn append(&self, host_id: &str, event: &Event) -> Result<bool, StoreError> {
+    async fn append(
+        &self,
+        host_id: &str,
+        event: &Event,
+        keep_for: Option<Duration>,
+    ) -> Result<bool, StoreError> {
         self.claim_session(&event.session_id, host_id).await?;
         let d = EventDoc {
             session_id: event.session_id.clone(),
@@ -386,6 +598,9 @@ impl Store for MongoStore {
             kind: event.kind,
             ts: event.ts as i64,
             body: event.body.clone(),
+            expire_at: keep_for.map(|k| {
+                DateTime::from_millis(DateTime::now().timestamp_millis() + k.as_millis() as i64)
+            }),
         };
         match self.events.insert_one(&d).await {
             Ok(_) => {}

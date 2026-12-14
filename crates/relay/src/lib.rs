@@ -9,6 +9,7 @@
 //! through the relay but is verified by the two ends (see `pi_seal::pairing`);
 //! the relay records the resulting link and enforces it on every frame.
 
+pub mod hosted;
 pub mod mongo;
 pub mod store;
 
@@ -44,8 +45,10 @@ pub const PAIRING_TTL: Duration = Duration::from_secs(600);
 #[derive(Clone, Debug, Default)]
 pub struct Config {
     /// Shared secret every `hello` must carry. `None` accepts anyone, which
-    /// is only safe on a loopback address.
+    /// is only safe on a loopback address. Not used on a hosted relay.
     pub token: Option<String>,
+    /// Accounts, sign-in and retention for the paid hosted relay.
+    pub hosted: Option<hosted::HostedConfig>,
 }
 
 type Tx = mpsc::UnboundedSender<Message>;
@@ -53,11 +56,15 @@ type Tx = mpsc::UnboundedSender<Message>;
 struct HostPeer {
     conn: u64,
     tx: Tx,
+    /// How long this host's events are kept (hosted relay, by plan).
+    keep_for: Option<Duration>,
 }
 
 struct ClientPeer {
     conn: u64,
     tx: Tx,
+    /// The account, on a hosted relay.
+    user: Option<String>,
     /// Hosts this client is paired with.
     links: HashSet<String>,
 }
@@ -122,6 +129,7 @@ impl<S: Store> Relay<S> {
         Router::new()
             .route("/ws", get(ws_handler::<S>))
             .route("/healthz", get(|| async { "ok" }))
+            .merge(hosted::routes::<S>())
             .with_state(self)
     }
 
@@ -182,7 +190,14 @@ impl<S: Store> Relay<S> {
     /// Store a host's event and fan it out to subscribers.
     async fn on_event(&self, host_id: &str, mut ev: Event, tx: &Tx) {
         ev.host_id = Some(host_id.to_string());
-        match self.store.append(host_id, &ev).await {
+        let keep_for = self
+            .routes
+            .lock()
+            .unwrap()
+            .hosts
+            .get(host_id)
+            .and_then(|h| h.keep_for);
+        match self.store.append(host_id, &ev, keep_for).await {
             Ok(true) => {}
             Ok(false) => return, // duplicate, already delivered
             Err(e) => {
@@ -497,6 +512,25 @@ impl<S: Store> Relay<S> {
                 return;
             }
         };
+        if self.config.hosted.is_some() {
+            // Pairing never crosses accounts.
+            let client_user = self
+                .routes
+                .lock()
+                .unwrap()
+                .clients
+                .get(client)
+                .and_then(|c| c.user.clone());
+            let host_user = self.store.device_user(&host).await.ok().flatten();
+            if client_user.is_none() || client_user != host_user {
+                let _ = tx.send(err(
+                    ErrorCode::NotFound,
+                    "no open pairing with that code",
+                    None,
+                ));
+                return;
+            }
+        }
         p.from = Some(client.to_string());
         p.pairing_id = id.clone();
         let mut routes = self.routes.lock().unwrap();
@@ -512,16 +546,34 @@ impl<S: Store> Relay<S> {
         routes.pending_pairs.insert(client.to_string(), (host, id));
     }
 
-    fn register(&self, role: Role, device_id: &str, conn: u64, tx: Tx, links: HashSet<String>) {
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        &self,
+        role: Role,
+        device_id: &str,
+        conn: u64,
+        tx: Tx,
+        links: HashSet<String>,
+        user: Option<String>,
+        keep_for: Option<Duration>,
+    ) {
         let mut routes = self.routes.lock().unwrap();
         let old = match role {
             Role::Host => routes
                 .hosts
-                .insert(device_id.to_string(), HostPeer { conn, tx })
+                .insert(device_id.to_string(), HostPeer { conn, tx, keep_for })
                 .map(|p| p.tx),
             Role::Client => routes
                 .clients
-                .insert(device_id.to_string(), ClientPeer { conn, tx, links })
+                .insert(
+                    device_id.to_string(),
+                    ClientPeer {
+                        conn,
+                        tx,
+                        user,
+                        links,
+                    },
+                )
                 .map(|p| p.tx),
         };
         if let Some(old) = old {
@@ -634,6 +686,43 @@ async fn serve_socket<S: Store>(relay: Arc<Relay<S>>, socket: WebSocket) {
             return;
         }
     };
+    // On a hosted relay the token is the account's, from signing in.
+    let account = match &relay.config.hosted {
+        None => None,
+        Some(h) => {
+            let found = match &hello.token {
+                Some(t) => {
+                    relay
+                        .store
+                        .account_for_token(Sha256::digest(t.as_bytes()).into())
+                        .await
+                }
+                None => Ok(None),
+            };
+            match found {
+                Ok(Some(a)) => Some(a),
+                Ok(None) => {
+                    let msg = format!(
+                        "sign in at {}/login and use the token it gives you",
+                        h.public_url
+                    );
+                    let _ = sink.send(err(ErrorCode::Unauthorized, msg, None)).await;
+                    return;
+                }
+                Err(e) => {
+                    let _ = sink
+                        .send(err(ErrorCode::Internal, e.to_string(), None))
+                        .await;
+                    return;
+                }
+            }
+        }
+    };
+    let keep_for = match (&relay.config.hosted, &account) {
+        (Some(h), Some(a)) => h.retention(&a.plan),
+        _ => None,
+    };
+    let user = account.map(|a| a.user_id);
     let Hello {
         role,
         device_id,
@@ -642,7 +731,7 @@ async fn serve_socket<S: Store>(relay: Arc<Relay<S>>, socket: WebSocket) {
     } = hello;
     if let Err(e) = relay
         .store
-        .check_device(&device_id, role, hash, name.as_deref())
+        .check_device(&device_id, role, hash, name.as_deref(), user.as_deref())
         .await
     {
         let code = match e {
@@ -683,7 +772,7 @@ async fn serve_socket<S: Store>(relay: Arc<Relay<S>>, socket: WebSocket) {
         relay_version: env!("CARGO_PKG_VERSION").into(),
         session_heads,
     })));
-    relay.register(role, &device_id, conn, tx.clone(), links);
+    relay.register(role, &device_id, conn, tx.clone(), links, user, keep_for);
     info!(?role, device_id, conn, "connected");
     match role {
         Role::Host => relay.host_changed(&device_id).await,
@@ -756,7 +845,8 @@ fn check_hello(config: &Config, hello: &Hello) -> Result<(), (ErrorCode, String)
             "device_id must be 1 to 128 characters".into(),
         ));
     }
-    if let Some(want) = &config.token
+    if config.hosted.is_none()
+        && let Some(want) = &config.token
         && hello.token.as_deref() != Some(want.as_str())
     {
         return Err((ErrorCode::Unauthorized, "bad or missing token".into()));

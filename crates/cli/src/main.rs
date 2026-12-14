@@ -100,7 +100,12 @@ enum Cmd {
         /// Load (true) or ignore (false) the project's own .pi settings.
         #[arg(long)]
         trust: Option<bool>,
+        /// Start from a GitHub pull request's head.
+        #[arg(long)]
+        pr: Option<u32>,
     },
+    /// List a project's open pull requests (needs the GitHub CLI on the host).
+    Prs { project: String },
     /// Send a prompt to a session and stream until pi settles.
     Send {
         session: String,
@@ -275,6 +280,7 @@ async fn main() -> Result<()> {
             model,
             detach,
             trust,
+            pr,
         } => {
             let pid = c.project_id(&host, &project).await?;
             let req = AppRequest::StartSession {
@@ -287,6 +293,7 @@ async fn main() -> Result<()> {
                 }),
                 model,
                 trust,
+                pull_request: pr,
             };
             let s: SessionSummary = c.call_as(&host, &req).await?;
             eprintln!(
@@ -362,6 +369,18 @@ async fn main() -> Result<()> {
                 )
                 .await?,
             );
+        }
+        Cmd::Prs { project } => {
+            let pid = c.project_id(&host, &project).await?;
+            let prs: Vec<pi_protocol::app::PullRequestInfo> = c
+                .call_as(&host, &AppRequest::ListPullRequests { project_id: pid })
+                .await?;
+            for p in prs {
+                println!(
+                    "#{:<5} {:<50} {} ({})",
+                    p.number, p.title, p.author, p.branch
+                );
+            }
         }
         Cmd::Diff { session } => {
             let s = c.find_session(&host, &session).await?;

@@ -91,8 +91,11 @@ export async function createWorktree(opts: {
   name: string;
   base: string;
   lockReason: string;
+  /** Check out this commit instead of `base` (a pull request's head). */
+  start?: string;
 }): Promise<Worktree> {
   const baseSha = await git(opts.repo, ["rev-parse", "--verify", `${opts.base}^{commit}`]);
+  const startSha = opts.start ?? baseSha;
   const stem = slug(opts.name);
   for (let i = 1; i < 100; i++) {
     const name = i === 1 ? stem : `${stem}-${i}`;
@@ -109,7 +112,7 @@ export async function createWorktree(opts: {
       "-b",
       branch,
       path,
-      baseSha,
+      startSha,
     ]);
     await copyWorktreeIncludes(opts.repo, path);
     return { path, branch, base: opts.base, baseSha };
@@ -277,4 +280,35 @@ export async function pushBranch(path: string, branch: string, base: string): Pr
   const m = url && /github\.com[:/]([^/]+)\/(.+?)(\.git)?$/.exec(url);
   if (!m) return undefined;
   return `https://github.com/${m[1]}/${m[2]}/compare/${encodeURIComponent(baseBranchName(base))}...${encodeURIComponent(branch)}?expand=1`;
+}
+
+/**
+ * Fetch a GitHub pull request's head. Returns its commit and the merge base
+ * with `base`, which session diffs compare against.
+ */
+export async function fetchPullRequest(repo: string, number: number, base: string): Promise<{ head: string; mergeBase: string }> {
+  if (!Number.isInteger(number) || number <= 0) throw new GitError("a pull request number is a positive integer");
+  await git(repo, ["fetch", "--quiet", "--no-tags", "origin", `pull/${number}/head`], 60_000);
+  const head = await git(repo, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]);
+  const mergeBase = await git(repo, ["merge-base", base, head]);
+  return { head, mergeBase };
+}
+
+export interface PullRequest {
+  number: number;
+  title: string;
+  author: string;
+  branch: string;
+}
+
+/** Open pull requests through the GitHub CLI, when it's installed and signed in. */
+export async function listPullRequests(repo: string): Promise<PullRequest[]> {
+  const r = await exec("gh", ["pr", "list", "--state", "open", "--limit", "50", "--json", "number,title,author,headRefName"], {
+    cwd: repo,
+    timeoutMs: 30_000,
+  });
+  if (r.code === 127) throw new GitError("the GitHub CLI (gh) isn't installed on the host");
+  if (r.code !== 0) throw new GitError(`gh pr list: ${(r.stderr || r.stdout).trim()}`);
+  const list = JSON.parse(r.stdout) as { number: number; title: string; author?: { login?: string }; headRefName: string }[];
+  return list.map((p) => ({ number: p.number, title: p.title, author: p.author?.login ?? "", branch: p.headRefName }));
 }

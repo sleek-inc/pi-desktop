@@ -82,6 +82,7 @@ fn state_label(s: SessionState) -> &'static str {
 impl AppView {
     pub fn new(
         runtime: tokio::runtime::Handle,
+        mut links: tokio::sync::mpsc::UnboundedReceiver<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -165,7 +166,54 @@ impl AppView {
         if !view.settings.relay.is_empty() {
             view.connect(cx);
         }
+        // pidesktop:// links, from the command line or the OS.
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(url) = links.recv().await {
+                let Some(link) = crate::links::parse(&url) else {
+                    continue;
+                };
+                if this
+                    .update_in(cx, |v, window, cx| v.apply_link(link, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         view
+    }
+
+    fn apply_link(
+        &mut self,
+        link: crate::links::DeepLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::links::DeepLink;
+        match link {
+            DeepLink::Pair { relay, code } => {
+                self.relay_input
+                    .update(cx, |s, cx| s.set_value(relay, window, cx));
+                self.code_input
+                    .update(cx, |s, cx| s.set_value(code, window, cx));
+                self.pairing_open = true;
+                self.pair(window, cx);
+            }
+            DeepLink::Auth { relay, token } => {
+                self.relay_input
+                    .update(cx, |s, cx| s.set_value(relay, window, cx));
+                self.token_input
+                    .update(cx, |s, cx| s.set_value(token, window, cx));
+                self.pairing_open = true;
+                self.notice = Some((
+                    false,
+                    "Signed in. Now enter the pairing code from pi --rc.".into(),
+                ));
+                self.save_settings_and_connect(cx);
+            }
+        }
+        cx.notify();
     }
 
     // ---- connection ---------------------------------------------------------
@@ -573,6 +621,7 @@ impl AppView {
             base: Some(BaseChoice::Default),
             model: None,
             trust,
+            pull_request: None,
         };
         self.call(
             &host,
@@ -894,6 +943,18 @@ impl AppView {
                     .child(Input::new(&self.relay_input))
                     .child(div().text_sm().child("Token"))
                     .child(Input::new(&self.token_input))
+                    .child(
+                        h_flex().child(Button::new("sign-in").link().small().label("Hosted relay? Sign in to get a token").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let relay = this.relay_input.read(cx).value().to_string();
+                                match crate::links::login_url(relay.trim()) {
+                                    Some(url) => cx.open_url(&url),
+                                    None => this.notice = Some((true, "Enter the relay's address first.".into())),
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                    )
                     .child(div().text_sm().child("Pairing code"))
                     .child(Input::new(&self.code_input))
                     .when_some(self.notice.clone(), |el, (err, text)| {
