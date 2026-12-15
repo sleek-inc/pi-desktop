@@ -1,6 +1,6 @@
 {
   "name": "@sleek-inc/pi-rc",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "description": "pi --rc: serve a folder of codebases to Pi Desktop as remote projects",
   "license": "MIT",
   "type": "module",
