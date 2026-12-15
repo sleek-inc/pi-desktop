@@ -15,6 +15,7 @@ export type { KeyEnvelope } from "./protocol/KeyEnvelope.ts";
 export type { PairRequest } from "./protocol/PairRequest.ts";
 export type { Payload } from "./protocol/Payload.ts";
 export type { ProjectInfo } from "./protocol/ProjectInfo.ts";
+export type { SessionRole } from "./protocol/SessionRole.ts";
 export type { SessionState } from "./protocol/SessionState.ts";
 export type { SessionSummary } from "./protocol/SessionSummary.ts";
 export type { SupervisorRecord } from "./protocol/SupervisorRecord.ts";

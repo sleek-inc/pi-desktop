@@ -69,6 +69,24 @@ pub enum AppRequest {
         #[ts(optional)]
         pull_request: Option<u32>,
     },
+    /// The project's coordinator: the session people talk to, which starts
+    /// threads and passes messages between them. Made the first time, with its
+    /// own worktree; started if it isn't running. Answers with its summary.
+    OpenCoordinator {
+        project_id: String,
+        /// Sent once pi is up.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        prompt: Option<String>,
+        /// `provider/model`, only used when pi starts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        model: Option<String>,
+        /// See [`AppRequest::StartSession`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        trust: Option<bool>,
+    },
     /// Slash commands of a project, for a prompt without a session: pi's
     /// built-ins, plus extension, prompt-template and skill commands once pi
     /// has run in the project. Sessions complete with `rc_complete`.
@@ -234,7 +252,26 @@ pub struct ProjectInfo {
     /// Folder name, or `org/repo` for a two-level scan.
     pub name: String,
     pub git: bool,
+    /// Sessions with a live pi process.
     pub running: u32,
+    /// Sessions with an agent run in progress.
+    #[serde(default)]
+    pub working: u32,
+    /// Sessions that show a question or picker and wait for an answer.
+    #[serde(default)]
+    pub waiting: u32,
+}
+
+/// What a session is for in its project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SessionRole {
+    /// One independent piece of work.
+    #[default]
+    Thread,
+    /// The project's one coordinator.
+    Coordinator,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -257,6 +294,8 @@ pub enum SessionState {
 pub struct SessionSummary {
     pub id: String,
     pub project_id: String,
+    #[serde(default)]
+    pub role: SessionRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub name: Option<String>,
@@ -274,6 +313,10 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub first_message: Option<String>,
+    /// The start of the session's latest reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub preview: Option<String>,
     #[ts(type = "number")]
     pub head_seq: u64,
     /// The title of a picker or question pi is showing, so the session needs
@@ -346,5 +389,21 @@ mod tests {
                 pull_request: None,
             }
         );
+    }
+
+    /// Hosts from before coordinators leave the role out.
+    #[test]
+    fn summaries_default_to_threads() {
+        let s: SessionSummary = serde_json::from_value(json!({
+            "id": "s1", "project_id": "p1", "state": "idle", "modified": 1, "head_seq": 0
+        }))
+        .unwrap();
+        assert_eq!(s.role, SessionRole::Thread);
+        let s = serde_json::to_value(SessionSummary {
+            role: SessionRole::Coordinator,
+            ..s
+        })
+        .unwrap();
+        assert_eq!(s["role"], "coordinator");
     }
 }

@@ -141,7 +141,8 @@ describe("supervisor", () => {
   });
 
   it("runs sessions in non-git projects in the folder itself", async () => {
-    const r = await sup.handle({ op: "start_session", project_id: project("notes").id });
+    await sup.handle({ op: "rpc", session_id: session.id, command: { type: "prompt", message: "hang" } });
+    const r = await sup.handle({ op: "start_session", project_id: project("notes").id, prompt: "hang" });
     assert.equal(r.ok, true, r.error);
     assert.equal((r.data as SessionSummary).branch, undefined);
   });
@@ -150,6 +151,7 @@ describe("supervisor", () => {
     const r = await sup.handle({ op: "start_session", project_id: project("notes").id });
     assert.equal(r.ok, false);
     assert.match(r.error!, /capacity/);
+    for (const s of sup.sessions()) await sup.handle({ op: "stop_session", session_id: s.id });
   });
 
   it("stops a session, unlocking its worktree, and resumes it on the next command", async () => {

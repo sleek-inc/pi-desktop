@@ -22,7 +22,19 @@ trust?: boolean,
  * Start from this GitHub pull request's head instead of the base
  * branch. The session's diff is against the PR's merge base.
  */
-pull_request?: number, } | { "op": "list_commands", project_id: string, } | { "op": "list_pull_requests", project_id: string, } | { "op": "resume_session", session_id: string, } | { "op": "rpc", session_id: string, command: Record<string, unknown>, } | { "op": "ui_command", session_id: string, command: Record<string, unknown>, } | { "op": "ui_response", session_id: string, response: Record<string, unknown>, } | { "op": "stop_session", session_id: string, } | { "op": "get_diff", session_id: string, } | { "op": "finish_session", session_id: string, action: FinishAction, 
+pull_request?: number, } | { "op": "open_coordinator", project_id: string, 
+/**
+ * Sent once pi is up.
+ */
+prompt?: string, 
+/**
+ * `provider/model`, only used when pi starts.
+ */
+model?: string, 
+/**
+ * See [`AppRequest::StartSession`].
+ */
+trust?: boolean, } | { "op": "list_commands", project_id: string, } | { "op": "list_pull_requests", project_id: string, } | { "op": "resume_session", session_id: string, } | { "op": "rpc", session_id: string, command: Record<string, unknown>, } | { "op": "ui_command", session_id: string, command: Record<string, unknown>, } | { "op": "ui_response", session_id: string, response: Record<string, unknown>, } | { "op": "stop_session", session_id: string, } | { "op": "get_diff", session_id: string, } | { "op": "finish_session", session_id: string, action: FinishAction, 
 /**
  * Commit message for uncommitted changes.
  */

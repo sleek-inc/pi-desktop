@@ -20,6 +20,8 @@ import {
   removeWorktree,
   resolveBase,
   unlockWorktree,
+  updateWorktree,
+  type Worktree,
   worktreeWork,
 } from "./git.ts";
 import { loadPiInternals, type PiInternals } from "./pi-internals.ts";
@@ -35,6 +37,7 @@ import {
   SessionIndex,
   TrustStore,
 } from "./state.ts";
+import { ago, clip, contentText, previewOf, readTranscript, relayContent, type RelayDetails, shortId, type ThreadRef } from "./threads.ts";
 import {
   type AppRequest,
   type AppResult,
@@ -62,7 +65,7 @@ export interface SupervisorOptions {
   root: string;
   /** 1 or 2 levels of subfolders become projects. */
   depth?: 1 | 2;
-  /** Most pi processes running at once. */
+  /** Most threads with a running pi at once; idle ones stop to make room. */
   capacity?: number;
   /** How to start pi. */
   pi: PiCommand;
@@ -85,6 +88,12 @@ export interface SupervisorOptions {
 const MIRROR = fileURLToPath(new URL("../child/pi-child.mjs", import.meta.url));
 /** What it exits with when it doesn't know this pi version. */
 const MIRROR_UNSUPPORTED = 78;
+/** The extension that makes a session a coordinator or a thread. */
+const THREADS = fileURLToPath(new URL("../child/threads.ts", import.meta.url));
+/** The coordinator delegates changes, so it can't make them itself. */
+const COORDINATOR_WITHOUT = "edit,write";
+/** Most notes kept for a coordinator that isn't running. */
+const MAX_NOTES = 20;
 /** How long a device's interest in a session's interface lasts. */
 const WATCH_MS = 150_000;
 
@@ -107,6 +116,23 @@ interface Live {
   waiting?: string;
   /** The last `rc_watch` from a device, replayed when pi restarts. */
   watch?: { command: PiRecord; until: number };
+  /** pi is on its way up; everyone who needs it waits for this. */
+  starting?: Promise<PiChild>;
+  /** About to get something to do, so not idle whatever its state says. */
+  held: number;
+  /** When it last did something, resuming included. */
+  active: number;
+  /** An agent run hasn't settled yet. */
+  inRun?: boolean;
+  /** The latest reply of the current run, and what went wrong in it. */
+  reply?: string;
+  failure?: string;
+  /** Deliveries pi hasn't confirmed. */
+  deliveries: Map<number, (error?: string) => void>;
+}
+
+function liveOf(rec: SessionRecord): Live {
+  return { rec, state: "stopped", recent: [], held: 0, active: Date.now(), deliveries: new Map() };
 }
 
 const RECENT_PER_SESSION = 2000;
@@ -152,7 +178,13 @@ export class Supervisor {
     this.mirror = this.pi !== undefined;
     this.rescan();
     for (const rec of this.index.all()) {
-      this.live.set(rec.id, { rec, state: "stopped", recent: [] });
+      this.live.set(rec.id, liveOf(rec));
+    }
+    for (const l of this.live.values()) {
+      if (!l.rec.report) continue;
+      l.rec.report = undefined;
+      const c = this.coordinatorOf(l.rec.projectId);
+      if (c) this.addNote(c, `Thread ${shortId(l.rec.id)} "${this.title(l)}" was interrupted when the host stopped. message_thread continues it.`);
     }
     await this.releaseStaleLocks();
     const idle = this.opts.idleMinutes ?? this.config.idleMinutes ?? 30;
@@ -227,14 +259,17 @@ export class Supervisor {
   }
 
   private projectInfos(): ProjectInfo[] {
-    return this.projectList.map((p) => ({
-      id: p.id,
-      name: p.name,
-      git: p.git,
-      running: [...this.live.values()].filter(
-        (l) => l.rec.projectId === p.id && l.child && !l.child.exited,
-      ).length,
-    }));
+    return this.projectList.map((p) => {
+      const up = [...this.live.values()].filter((l) => l.rec.projectId === p.id && l.child && !l.child.exited);
+      return {
+        id: p.id,
+        name: p.name,
+        git: p.git,
+        running: up.length,
+        working: up.filter((l) => l.state === "running").length,
+        waiting: up.filter((l) => l.waiting).length,
+      };
+    });
   }
 
   private project(id: string): Project {
@@ -247,12 +282,14 @@ export class Supervisor {
     return {
       id: l.rec.id,
       project_id: l.rec.projectId,
+      role: l.rec.coordinator ? "coordinator" : "thread",
       name: l.rec.name,
       state: l.state,
       branch: l.rec.worktree?.branch,
       base: l.rec.worktree?.base,
       modified: l.rec.modified,
       first_message: l.rec.firstMessage,
+      preview: l.rec.preview,
       head_seq: l.rec.seq,
       waiting: l.waiting,
     };
@@ -274,12 +311,15 @@ export class Supervisor {
 
   private emit(l: Live, record: PiRecord | Record<string, unknown>) {
     l.rec.seq += 1;
-    l.rec.modified = Date.now();
+    const now = Date.now();
+    l.active = now;
+    // Starting and stopping pi isn't news from the session.
+    if (record.type !== "rc_session_state") l.rec.modified = now;
     const ev: Event = {
       session_id: l.rec.id,
       seq: l.rec.seq,
       kind: kindOf(record),
-      ts: l.rec.modified,
+      ts: now,
       body: plain(record),
     };
     l.recent.push(ev);
@@ -314,13 +354,12 @@ export class Supervisor {
 
   private spawn(l: Live, model?: string): PiChild {
     if (l.child && !l.child.exited) return l.child;
-    if (this.running >= this.capacity) {
-      throw new Error(`at capacity: ${this.capacity} sessions are running`);
-    }
     // After a fork pi keeps the session in a file of its own choosing.
     const args = l.rec.piSession ? ["--session", l.rec.piSession] : ["--session-id", l.rec.id];
     if (!l.rec.piSession && l.rec.forkFrom) args.unshift("--fork", l.rec.forkFrom);
     if (l.rec.name) args.push("--name", l.rec.name);
+    args.push("--extension", THREADS);
+    if (l.rec.coordinator) args.push("--exclude-tools", COORDINATOR_WITHOUT);
     // Only at first: pi keeps the model picked since then with the session.
     const m = model ?? (l.rec.started ? undefined : this.opts.model);
     if (m) args.push("--model", m);
@@ -339,14 +378,21 @@ export class Supervisor {
       env: {
         ...process.env,
         PI_RC_PROJECT_DIR: project.dir,
+        PI_RC_ROLE: l.rec.coordinator ? "coordinator" : "thread",
+        PI_RC_PROJECT: project.name,
+        PI_RC_BRANCH: l.rec.worktree?.branch ?? "",
         PI_RC_PROJECT_WORKTREES: l.rec.worktree ? dirname(l.rec.worktree.path) : "",
         // A copy or an older session brings messages this log doesn't have.
         PI_RC_HISTORY: l.rec.forkFrom || l.rec.seq === 0 ? "1" : "",
       },
       onRecord: (rec) => this.onRecord(l, rec),
+      onMessage: (m) => this.onChildMessage(l, child, m),
       onExit: (code, signal, stderr) => {
         if (l.child !== child) return;
         l.child = undefined;
+        l.inRun = false;
+        for (const done of l.deliveries.values()) done("pi stopped");
+        l.deliveries.clear();
         if (l.rec.worktree) l.unlocking = unlockWorktree(this.repoOf(l), l.rec.worktree.path);
         l.waiting = undefined;
         if (mirror && code === MIRROR_UNSUPPORTED) {
@@ -354,10 +400,12 @@ export class Supervisor {
           this.mirror = false;
         } else if (l.stopping || code === 0) {
           this.setState(l, "stopped");
+          this.onRunLost(l, "it was stopped before it finished");
         } else {
           const why = `pi exited (${signal ?? code})${stderr ? ": " + stderr.trim().split("\n").slice(-3).join(" | ") : ""}`;
           this.note(`${this.label(l)} crashed: ${why}`);
           this.setState(l, "crashed", why);
+          this.onRunLost(l, why);
         }
       },
     });
@@ -370,49 +418,118 @@ export class Supervisor {
   }
 
   /** Start pi for a session and wait until it answers. */
-  private async ensureRunning(l: Live, model?: string): Promise<PiChild> {
-    const existing = l.child && !l.child.exited ? l.child : undefined;
-    let child = existing ?? this.spawn(l, model);
-    if (!existing) {
-      const mirrored = this.mirror;
-      try {
-        await child.request({ type: "get_state" }, 60_000);
-      } catch (e) {
-        if (!mirrored || this.mirror) throw e;
-        await l.unlocking;
-        child = this.spawn(l, model);
-        await child.request({ type: "get_state" }, 60_000);
-      }
-      if (!l.rec.started) {
-        l.rec.started = true;
-        this.index.put(l.rec);
-      }
-      if (l.rec.forkFrom) {
-        // Forked from another session; maybe from one of its earlier messages.
-        l.rec.forkFrom = undefined;
-        if (l.rec.forkEntry) {
-          const entryId = l.rec.forkEntry;
-          l.rec.forkEntry = undefined;
-          const copy = (await child.request({ type: "get_state" })).data as { sessionFile?: string } | undefined;
-          const r = await child.request({ type: "fork", entryId });
-          if (r.success === false) throw new Error(String(r.error ?? "pi couldn't fork from that message"));
-          // Like pi: the message you forked from is back in the prompt.
-          const text = (r.data as { text?: string } | undefined)?.text;
-          if (text && this.mirror) await child.request({ type: "rc_editor", text });
-          const state = await child.request({ type: "get_state" });
-          const file = (state.data as { sessionFile?: string } | undefined)?.sessionFile;
-          if (file) {
-            l.rec.piSession = file;
-            // The whole copy was only a step on the way here.
-            if (copy?.sessionFile && copy.sessionFile !== file) rmSync(copy.sessionFile, { force: true });
-          }
-        }
-        this.index.put(l.rec);
-      }
-      this.setState(l, "idle");
-      if (this.mirror && l.watch && l.watch.until > Date.now()) child.write(l.watch.command);
+  private ensureRunning(l: Live, model?: string): Promise<PiChild> {
+    if (l.starting) return l.starting;
+    if (l.child && !l.child.exited && !l.stopping) return Promise.resolve(l.child);
+    l.starting = this.hold(l, () => this.start(l, model)).finally(() => {
+      l.starting = undefined;
+    });
+    return l.starting;
+  }
+
+  /** Keep `l` from being stopped to make room while `fn` runs. */
+  private async hold<T>(l: Live, fn: () => Promise<T>): Promise<T> {
+    l.held++;
+    try {
+      return await fn();
+    } finally {
+      l.held--;
     }
+  }
+
+  /** pi took a message and starts the run a moment later: not idle in between. */
+  private expectRun(l: Live): Promise<void> {
+    const child = l.child;
+    return this.hold(l, async () => {
+      for (let i = 0; i < 100 && l.state === "idle" && l.child === child; i++) await new Promise((r) => setTimeout(r, 10));
+    });
+  }
+
+  /** Threads with a live pi. Coordinators don't count, so you can always reach them. */
+  private get threadsUp(): Live[] {
+    return [...this.live.values()].filter((l) => !l.rec.coordinator && l.child && !l.child.exited);
+  }
+
+  /** Threads that have nothing to do, the first to stop first: not one somebody looks at. */
+  private spare(): Live[] {
+    const now = Date.now();
+    const watched = (l: Live) => Number(l.watch !== undefined && l.watch.until > now);
+    return this.threadsUp
+      .filter((l) => l.state === "idle" && !l.waiting && !l.held && !l.stopping)
+      .sort((a, b) => watched(a) - watched(b) || a.active - b.active);
+  }
+
+  private checkRoom() {
+    if (this.threadsUp.length >= this.capacity && !this.spare().length) {
+      throw new Error(`at capacity: ${this.capacity} sessions are working, the most this host runs at once. Try again when one finishes.`);
+    }
+  }
+
+  /** Idle threads give way: they start again with their next message. */
+  private async makeRoom(): Promise<void> {
+    while (this.threadsUp.length >= this.capacity) {
+      this.checkRoom();
+      await this.stopSession(this.spare()[0]!);
+    }
+  }
+
+  private async start(l: Live, model?: string): Promise<PiChild> {
+    // It may still be on its way out, to make room for another.
+    if (l.child && !l.child.exited) await l.child.stop();
+    if (!l.rec.coordinator) await this.makeRoom();
+    if (l.rec.coordinator && l.rec.started && l.rec.worktree) await this.refresh(l, l.rec.worktree);
+    const mirrored = this.mirror;
+    let child = this.spawn(l, model);
+    let state: PiRecord;
+    try {
+      state = await child.request({ type: "get_state" }, 60_000);
+    } catch (e) {
+      if (!mirrored || this.mirror) throw e;
+      await l.unlocking;
+      child = this.spawn(l, model);
+      state = await child.request({ type: "get_state" }, 60_000);
+    }
+    l.rec.started = true;
+    if (l.rec.forkFrom) {
+      // Forked from another session; maybe from one of its earlier messages.
+      l.rec.forkFrom = undefined;
+      if (l.rec.forkEntry) {
+        const entryId = l.rec.forkEntry;
+        l.rec.forkEntry = undefined;
+        const copy = state.data as { sessionFile?: string } | undefined;
+        const r = await child.request({ type: "fork", entryId });
+        if (r.success === false) throw new Error(String(r.error ?? "pi couldn't fork from that message"));
+        // Like pi: the message you forked from is back in the prompt.
+        const text = (r.data as { text?: string } | undefined)?.text;
+        if (text && this.mirror) await child.request({ type: "rc_editor", text });
+        state = await child.request({ type: "get_state" });
+        const file = (state.data as { sessionFile?: string } | undefined)?.sessionFile;
+        if (file) {
+          l.rec.piSession = file;
+          // The whole copy was only a step on the way here.
+          if (copy?.sessionFile && copy.sessionFile !== file) rmSync(copy.sessionFile, { force: true });
+        }
+      }
+    }
+    l.rec.sessionFile = (state.data as { sessionFile?: string } | undefined)?.sessionFile ?? l.rec.sessionFile;
+    this.index.put(l.rec);
+    this.setState(l, "idle");
+    if (this.mirror && l.watch && l.watch.until > Date.now()) child.write(l.watch.command);
     return child;
+  }
+
+  /** A coordinator reads the project, so its untouched worktree follows the base branch. */
+  private async refresh(l: Live, wt: Worktree) {
+    try {
+      const work = await worktreeWork(wt.path, wt.baseSha);
+      if (work.dirty || work.commits) return;
+      const repo = this.repoOf(l);
+      wt.base = await resolveBase(repo, "default");
+      wt.baseSha = await updateWorktree(repo, wt.path, wt.base);
+      this.index.put(l.rec);
+    } catch (e) {
+      this.note(`${this.label(l)}: couldn't update its worktree: ${e instanceof Error ? e.message : e}`);
+    }
   }
 
   private onRecord(l: Live, rec: PiRecord) {
@@ -431,6 +548,7 @@ export class Supervisor {
       case "rc_session":
         if (typeof rec.sessionFile === "string") {
           l.rec.piSession = rec.sessionFile;
+          l.rec.sessionFile = rec.sessionFile;
           this.index.put(l.rec);
         }
         return;
@@ -443,23 +561,38 @@ export class Supervisor {
         this.announce(l);
         break;
     }
-    if (rec.type === "agent_start") this.setState(l, "running");
+    if (rec.type === "agent_start") {
+      if (!l.inRun) {
+        l.reply = undefined;
+        l.failure = undefined;
+      }
+      l.inRun = true;
+      this.setState(l, "running");
+    }
+    if (rec.type === "message_end") this.onReply(l, rec.message as { role?: string; content?: unknown; errorMessage?: string });
     if (
       !l.rec.firstMessage &&
       rec.type === "message_start" &&
       (rec.message as { role?: string } | undefined)?.role === "user"
     ) {
-      const content = (rec.message as { content?: unknown }).content;
-      const text =
-        typeof content === "string"
-          ? content
-          : Array.isArray(content)
-            ? content.map((c: { text?: string }) => c.text ?? "").join(" ")
-            : "";
-      l.rec.firstMessage = text.slice(0, 200);
+      l.rec.firstMessage = contentText((rec.message as { content?: unknown }).content).slice(0, 200);
     }
     this.emit(l, rec);
-    if (rec.type === "agent_settled") this.setState(l, "idle");
+    if (rec.type === "agent_settled") {
+      this.setState(l, "idle");
+      if (l.inRun) this.onSettled(l, rec.aborted === true);
+      l.inRun = false;
+    }
+  }
+
+  private onReply(l: Live, m: { role?: string; content?: unknown; errorMessage?: string } | undefined) {
+    if (m?.role !== "assistant") return;
+    l.failure = m.errorMessage;
+    const text = contentText(m.content).trim();
+    if (!text) return;
+    l.reply = text;
+    l.rec.preview = previewOf(text);
+    this.announce(l);
   }
 
   private sendUi(l: Live, update: Record<string, unknown>) {
@@ -486,6 +619,234 @@ export class Supervisor {
     return l;
   }
 
+  // ---- coordinator and threads --------------------------------------------
+
+  private coordinatorOf(projectId: string): Live | undefined {
+    return [...this.live.values()].find((l) => l.rec.projectId === projectId && l.rec.coordinator);
+  }
+
+  private makingCoordinator = new Map<string, Promise<Live>>();
+
+  private async openCoordinator(req: Extract<AppRequest, { op: "open_coordinator" }>): Promise<SessionSummary> {
+    const project = this.project(req.project_id);
+    this.checkTrust(project, req.trust);
+    let l = this.coordinatorOf(project.id);
+    if (!l) {
+      // Two devices can ask at once.
+      let making = this.makingCoordinator.get(project.id);
+      if (!making) {
+        making = this.createSession(project, { name: "Coordinator", coordinator: true }).finally(() =>
+          this.makingCoordinator.delete(project.id),
+        );
+        this.makingCoordinator.set(project.id, making);
+      }
+      l = await making;
+    }
+    await this.firstPrompt(l, req.prompt, req.model);
+    return this.summary(l);
+  }
+
+  /** `/new` in a coordinator: a fresh one, and the old one stays as a thread. */
+  private async replaceCoordinator(l: Live): Promise<SessionSummary> {
+    await this.stopSession(l);
+    l.rec.coordinator = undefined;
+    l.rec.name = `Coordinator until ${new Date().toISOString().slice(0, 10)}`;
+    l.rec.notes = undefined;
+    this.index.put(l.rec);
+    this.announce(l);
+    return this.openCoordinator({ op: "open_coordinator", project_id: l.rec.projectId });
+  }
+
+  private ref(l: Live): ThreadRef {
+    return { id: l.rec.id, title: this.title(l) };
+  }
+
+  /** Give a session a message from another one, starting pi if needed. */
+  private deliver(l: Live, details: RelayDetails, deliverAs: "steer" | "followUp"): Promise<void> {
+    return this.hold(l, async () => {
+      const child = await this.ensureRunning(l);
+      const content = relayContent(details);
+      const id = ++this.deliveryId;
+      const error = await new Promise<string | undefined>((resolve) => {
+        const timer = setTimeout(() => {
+          l.deliveries.delete(id);
+          resolve("pi didn't take the message");
+        }, 15_000);
+        l.deliveries.set(id, (e) => {
+          clearTimeout(timer);
+          resolve(e);
+        });
+        try {
+          child.send({ type: "deliver", id, content, details, deliverAs });
+        } catch (e) {
+          l.deliveries.get(id)!(e instanceof Error ? e.message : String(e));
+          l.deliveries.delete(id);
+        }
+      });
+      if (error) throw new Error(`couldn't reach "${this.title(l)}": ${error}`);
+      await this.expectRun(l);
+    });
+  }
+  private deliveryId = 0;
+
+  /** Tell the coordinator something; it can be stopped, or busy. */
+  private tellCoordinator(thread: Live, kind: RelayDetails["kind"], text: string) {
+    const c = this.coordinatorOf(thread.rec.projectId);
+    if (!c) return;
+    this.deliver(c, { kind, from: this.ref(thread), text }, "followUp").catch((e) => {
+      // Not lost: it reads this on its next turn.
+      this.addNote(c, `Thread ${shortId(thread.rec.id)} "${this.title(thread)}" (${kind}): ${clip(text, 2000)}`);
+      this.note(`${this.label(c)} didn't get a message: ${e instanceof Error ? e.message : e}`);
+    });
+  }
+
+  private addNote(c: Live, note: string) {
+    c.rec.notes = [...(c.rec.notes ?? []), note].slice(-MAX_NOTES);
+    this.index.put(c.rec);
+  }
+
+  private onSettled(l: Live, aborted: boolean) {
+    if (l.rec.coordinator) return;
+    const failed = l.failure;
+    const text = failed ? `The run failed: ${failed}${l.reply ? `\n\nIts last reply:\n${l.reply}` : ""}` : (l.reply ?? "It finished without a reply.");
+    const report = l.rec.report;
+    l.rec.report = undefined;
+    this.index.put(l.rec);
+    if (report && !aborted) {
+      this.tellCoordinator(l, failed ? "failed" : "report", text);
+      return;
+    }
+    // The user works with this thread directly: no reason to wake the coordinator.
+    const c = this.coordinatorOf(l.rec.projectId);
+    const what = aborted ? "was stopped" : failed ? "failed" : "finished a run the user started";
+    if (c) this.addNote(c, `Thread ${shortId(l.rec.id)} "${this.title(l)}" ${what}. ${clip(text.replace(/\s+/g, " "), 600)}`);
+  }
+
+  /** pi went away in the middle of a task from the coordinator. */
+  private onRunLost(l: Live, why: string) {
+    if (!l.rec.report || this.closing) return;
+    l.rec.report = undefined;
+    this.tellCoordinator(l, "failed", `The run ended early: ${why}`);
+  }
+  private closing = false;
+
+  /** The thread a coordinator means: an id, the start of one, or a title. */
+  private findThread(projectId: string, what: unknown): Live {
+    const t = String(what ?? "").trim().replace(/^"|"$/g, "");
+    const all = [...this.live.values()].filter((l) => l.rec.projectId === projectId && !l.rec.coordinator);
+    const byId = t.length >= 4 ? all.filter((l) => l.rec.id.startsWith(t)) : [];
+    const found = byId.length ? byId : all.filter((l) => this.title(l).toLowerCase() === t.toLowerCase());
+    if (found.length === 1) return found[0]!;
+    throw new Error(found.length ? `several threads match "${t}"; use the id` : `no thread "${t}"; list_threads shows them`);
+  }
+
+  private onChildMessage(l: Live, child: PiChild, m: PiRecord) {
+    if (m.type === "delivered") {
+      const id = Number(m.id);
+      l.deliveries.get(id)?.(m.error as string | undefined);
+      l.deliveries.delete(id);
+      return;
+    }
+    if (m.type !== "request") return;
+    void this.onThreadTool(l, String(m.action), (m.params ?? {}) as Record<string, unknown>)
+      .then(
+        (data) => ({ ok: true, data }),
+        (e: unknown) => ({ ok: false, error: e instanceof Error ? e.message : String(e) }),
+      )
+      .then((r) => {
+        if (!child.exited) child.send({ type: "reply", id: m.id, ...r });
+      })
+      .catch(() => {});
+  }
+
+  /** The tools of `child/threads.ts`. */
+  private async onThreadTool(l: Live, action: string, p: Record<string, unknown>): Promise<unknown> {
+    if (!l.rec.coordinator) {
+      if (action !== "message_coordinator") throw new Error(`only the coordinator can ${action}`);
+      if (!this.coordinatorOf(l.rec.projectId)) throw new Error("this project has no coordinator yet; tell the user instead");
+      this.tellCoordinator(l, "message", String(p.message ?? ""));
+      return {};
+    }
+    const projectId = l.rec.projectId;
+    switch (action) {
+      case "take_notes": {
+        const notes = l.rec.notes ?? [];
+        l.rec.notes = undefined;
+        if (notes.length) this.index.put(l.rec);
+        return { notes };
+      }
+      case "spawn_thread":
+        return this.spawnThread(this.project(projectId), p as { title: string; prompt: string; base?: string; model?: string });
+      case "message_thread": {
+        const t = this.findThread(projectId, p.thread);
+        t.rec.report = true;
+        this.index.put(t.rec);
+        await this.deliver(t, { kind: "message", from: "coordinator", text: String(p.message ?? "") }, "steer");
+        return this.ref(t);
+      }
+      case "list_threads":
+        await this.listSessions(projectId); // adopts sessions pi has for the folder
+        return {
+          threads: [...this.live.values()]
+            .filter((t) => t.rec.projectId === projectId && !t.rec.coordinator)
+            .sort((a, b) => b.rec.modified - a.rec.modified)
+            .slice(0, 40)
+            .map((t) => ({
+              id: shortId(t.rec.id),
+              title: this.title(t),
+              state: t.waiting ? `waiting for the user to answer: ${t.waiting}` : t.state === "running" ? "working" : t.state === "crashed" ? "crashed" : "idle",
+              active: ago(t.rec.modified),
+              branch: t.rec.worktree?.branch,
+              worktree: t.rec.worktree?.path,
+              latest: t.rec.preview,
+            })),
+        };
+      case "read_thread": {
+        const t = this.findThread(projectId, p.thread);
+        const file = t.rec.sessionFile ?? t.rec.piSession ?? (await this.sessionFile(t));
+        if (!existsSync(file)) return { transcript: "No messages yet." };
+        return { transcript: readTranscript(file, Number(p.limit) || 10) };
+      }
+      case "stop_thread": {
+        const t = this.findThread(projectId, p.thread);
+        t.rec.report = undefined;
+        if (t.child && !t.child.exited && t.state === "running") await this.rpc(t, { type: "abort" });
+        return this.ref(t);
+      }
+      default:
+        throw new Error(`unknown action ${action}`);
+    }
+  }
+
+  /** Answers once the worktree exists; pi starts after that. */
+  private async spawnThread(project: Project, p: { title: string; prompt: string; base?: string; model?: string }) {
+    if (!p.prompt?.trim()) throw new Error("a thread needs a prompt");
+    this.checkRoom();
+    const t = await this.createSession(project, { name: clip(p.title.replace(/\s+/g, " ").trim(), 80) || "Untitled", from: p.base });
+    t.rec.report = true;
+    t.rec.firstMessage = p.prompt.slice(0, 200);
+    this.index.put(t.rec);
+    this.announce(t);
+    void this.hold(t, async () => {
+      try {
+        await this.prepare(t);
+        await this.ensureRunning(t, p.model);
+        await this.deliver(t, { kind: "task", from: "coordinator", text: p.prompt }, "steer");
+        this.note(`${this.label(t)} started by the coordinator`);
+      } catch (e) {
+        const why = e instanceof Error ? e.message : String(e);
+        this.note(`${this.label(t)} failed to start: ${why}`);
+        this.emit(t, { type: "rc_notice", level: "error", text: `This thread couldn't start: ${why}` });
+        // A crash has told the coordinator already.
+        if (t.rec.report) {
+          t.rec.report = undefined;
+          this.tellCoordinator(t, "failed", `The thread couldn't start: ${why}`);
+        }
+      }
+    });
+    return { ...this.ref(t), id: t.rec.id, branch: t.rec.worktree?.branch };
+  }
+
   // ---- requests ---------------------------------------------------------
 
   async handle(req: AppRequest): Promise<AppResult> {
@@ -507,6 +868,8 @@ export class Supervisor {
         return this.listSessions(req.project_id);
       case "start_session":
         return this.startSession(req);
+      case "open_coordinator":
+        return this.openCoordinator(req);
       case "resume_session": {
         const l = this.session(req.session_id);
         await this.ensureRunning(l);
@@ -514,8 +877,8 @@ export class Supervisor {
       }
       case "rpc": {
         const l = this.session(req.session_id);
-        const child = await this.ensureRunning(l);
         const command = req.command as PiRecord;
+        const child = await this.ensureRunning(l);
         if (command.type === "prompt" && typeof command.message === "string") {
           const routed = await this.routeInput(l, command.message);
           if (routed) return routed;
@@ -523,6 +886,7 @@ export class Supervisor {
         const long = command.type === "compact" || command.type === "bash";
         const res = await child.request(command, long ? 30 * 60_000 : 120_000);
         if (res.success === false) throw new Error(String(res.error ?? "pi refused the command"));
+        if (command.type === "prompt") void this.expectRun(l);
         return res.data ?? null;
       }
       case "ui_command":
@@ -546,6 +910,8 @@ export class Supervisor {
         return this.finishSession(this.session(req.session_id), req.action, req.message);
       case "close_session":
         return this.closeSession(req.session_id, req.action ?? "keep");
+      default:
+        throw new Error(`this host doesn't know "${(req as { op: string }).op}". Update pi-rc on it: pi update npm:@sleek-inc/pi-rc`);
     }
   }
 
@@ -564,6 +930,7 @@ export class Supervisor {
           out.set(s.id, {
             id: s.id,
             project_id: projectId,
+            role: "thread",
             name: s.name,
             state: "stopped",
             modified: s.modified.getTime(),
@@ -582,7 +949,7 @@ export class Supervisor {
               firstMessage: s.firstMessage.slice(0, 200),
               seq: 0,
             };
-            this.live.set(s.id, { rec, state: "stopped", recent: [] });
+            this.live.set(s.id, liveOf(rec));
           }
         }
       } catch (e) {
@@ -594,78 +961,132 @@ export class Supervisor {
 
   private async startSession(req: Extract<AppRequest, { op: "start_session" }>): Promise<SessionSummary> {
     const project = this.project(req.project_id);
-    if (this.running >= this.capacity) {
-      throw new Error(`at capacity: ${this.capacity} sessions are running`);
+    this.checkRoom();
+    this.checkTrust(project, req.trust);
+    if (req.pull_request && !project.git) throw new Error(`${project.name} isn't a git repository`);
+    const l = await this.createSession(project, {
+      name: req.name,
+      stem: req.pull_request
+        ? `pr ${req.pull_request}`
+        : req.prompt && !/^[/!]/.test(req.prompt.trim())
+          ? req.prompt.split(/\s+/).slice(0, 5).join(" ")
+          : undefined,
+      base: req.base,
+      pullRequest: req.pull_request,
+    });
+    await this.firstPrompt(l, req.prompt, req.model);
+    return this.summary(l);
+  }
+
+  private checkTrust(project: Project, answer?: boolean) {
+    if (!this.needsTrust(project)) return;
+    if (answer !== undefined) this.trust.set(project.id, answer);
+    else if (this.trust.get(project.id) === undefined) {
+      throw new Error(
+        `needs_trust: ${project.name} has its own .pi settings (extensions, prompts, skills). Load them for sessions in this project?`,
+      );
     }
-    if (this.needsTrust(project)) {
-      if (req.trust !== undefined) this.trust.set(project.id, req.trust);
-      else if (this.trust.get(project.id) === undefined) {
-        throw new Error(
-          `needs_trust: ${project.name} has its own .pi settings (extensions, prompts, skills). Load them for sessions in this project?`,
-        );
-      }
-    }
+  }
+
+  private treeLocks = new Map<string, Promise<unknown>>();
+
+  /** Make worktrees of one repository one after the other: git locks it, and names have to stay free. */
+  private async makeWorktree(project: Project, make: () => Promise<Worktree>): Promise<Worktree> {
+    const before = this.treeLocks.get(project.id) ?? Promise.resolve();
+    const mine = before.then(make, make);
+    this.treeLocks.set(project.id, mine);
+    return mine;
+  }
+
+  /** A new session's record and worktree. pi doesn't run yet. */
+  private async createSession(
+    project: Project,
+    o: {
+      name?: string;
+      /** Names the branch when there's no name. */
+      stem?: string;
+      coordinator?: boolean;
+      base?: "default" | "head";
+      /** Start at this branch or commit instead. */
+      from?: string;
+      pullRequest?: number;
+    },
+  ): Promise<Live> {
     const id = randomUUID();
     const now = Date.now();
     const rec: SessionRecord = {
       id,
       projectId: project.id,
-      name: req.name,
+      name: o.name,
       cwd: project.dir,
       created: now,
       modified: now,
       seq: 0,
+      ...(o.coordinator ? { coordinator: true } : {}),
     };
-    if (req.pull_request && !project.git) throw new Error(`${project.name} isn't a git repository`);
     if (project.git) {
-      const base = await resolveBase(project.dir, req.base ?? "default");
-      let start: string | undefined;
-      let diffBase = base;
-      if (req.pull_request) {
-        const pr = await fetchPullRequest(project.dir, req.pull_request, base);
-        start = pr.head;
-        diffBase = pr.mergeBase;
-      }
-      const wtName =
-        req.name ??
-        (req.pull_request
-          ? `pr ${req.pull_request}`
-          : req.prompt && !/^[/!]/.test(req.prompt.trim())
-            ? req.prompt.split(/\s+/).slice(0, 5).join(" ")
-            : `session ${id.slice(0, 8)}`);
-      const wt = await createWorktree({
-        repo: project.dir,
-        worktreesRoot: join(this.root, WORKTREES_DIR),
-        project: project.name,
-        name: wtName,
-        base: diffBase,
-        lockReason: LOCK_PREFIX + id,
-        start,
+      const wt = await this.makeWorktree(project, async () => {
+        const base = await resolveBase(project.dir, o.base ?? "default");
+        let start: string | undefined;
+        let diffBase = base;
+        if (o.pullRequest) {
+          const pr = await fetchPullRequest(project.dir, o.pullRequest, base);
+          start = pr.head;
+          diffBase = pr.mergeBase;
+        } else if (o.from) {
+          diffBase = await git(project.dir, ["rev-parse", "--verify", "--end-of-options", `${o.from}^{commit}`]).catch(() => {
+            throw new Error(`no branch or commit ${o.from} in ${project.name}`);
+          });
+        }
+        const wt = await createWorktree({
+          repo: project.dir,
+          worktreesRoot: join(this.root, WORKTREES_DIR),
+          project: project.name,
+          name: o.name ?? o.stem ?? `session ${id.slice(0, 8)}`,
+          base: diffBase,
+          lockReason: LOCK_PREFIX + id,
+          start,
+        });
+        // Diffs compare against the commit it started from; merges and pushes target the base branch.
+        wt.base = base;
+        this.note(`${project.name}: worktree ${wt.branch} from ${o.from ?? base}`);
+        return wt;
       });
-      // Diffs compare against the merge base; merges and pushes target the base branch.
-      wt.base = base;
-      if (req.pull_request) rec.pullRequest = req.pull_request;
+      if (o.pullRequest) rec.pullRequest = o.pullRequest;
       rec.cwd = wt.path;
       rec.worktree = wt;
-      this.note(`${project.name}: worktree ${wt.branch} from ${base}`);
     }
     this.index.put(rec);
-    const l: Live = { rec, state: "stopped", recent: [] };
+    const l = liveOf(rec);
     this.live.set(id, l);
-    try {
-      const setup = this.config.setup?.[project.name];
-      if (setup && rec.worktree) await this.runSetup(l, setup);
-      const child = await this.ensureRunning(l, req.model);
-      this.note(`${this.label(l)} started`);
-      if (req.prompt && !(await this.routeInput(l, req.prompt))) {
-        const res = await child.request({ type: "prompt", message: req.prompt });
-        if (res.success === false) throw new Error(String(res.error ?? "prompt refused"));
+    return l;
+  }
+
+  /** The project's setup command, once, in a new worktree. */
+  private async prepare(l: Live) {
+    const setup = this.config.setup?.[this.project(l.rec.projectId).name];
+    if (setup && l.rec.worktree && !l.rec.started) await this.runSetup(l, setup);
+  }
+
+  /** Bring a session up and send its first message. */
+  private firstPrompt(l: Live, prompt?: string, model?: string): Promise<void> {
+    return this.hold(l, async () => {
+      const fresh = !l.rec.started;
+      try {
+        // The coordinator only reads, so it needs no setup.
+        if (!l.rec.coordinator) await this.prepare(l);
+        const child = await this.ensureRunning(l, model);
+        if (fresh) this.note(`${this.label(l)} started`);
+        if (prompt && !(await this.routeInput(l, prompt))) {
+          const res = await child.request({ type: "prompt", message: prompt, streamingBehavior: "followUp" });
+          if (res.success === false) throw new Error(String(res.error ?? "prompt refused"));
+          void this.expectRun(l);
+        }
+      } catch (e) {
+        this.note(`${this.label(l)} failed to start: ${String(e)}`);
+        throw e;
       }
-    } catch (e) {
-      this.note(`${this.label(l)} failed to start: ${String(e)}`);
-      throw e;
-    }
-    return this.summary(l);
+    });
   }
 
   /** The project has settings that pi only loads when trusted, and pi's own list doesn't say. */
@@ -738,7 +1159,7 @@ export class Supervisor {
   private async reapIdle(idleMs: number) {
     const now = Date.now();
     for (const l of this.live.values()) {
-      if (l.child && !l.child.exited && l.state === "idle" && !l.waiting && now - l.rec.modified > idleMs) {
+      if (l.child && !l.child.exited && l.state === "idle" && !l.waiting && !l.held && now - l.active > idleMs) {
         await this.stopSession(l);
         this.note(`${this.label(l)} stopped after ${Math.round(idleMs / 60000)} idle minutes`);
       }
@@ -891,7 +1312,9 @@ export class Supervisor {
       let s: SessionSummary;
       switch (req.action) {
         case "new":
-          s = await this.startSession({ op: "start_session", project_id: project.id, base: "default" });
+          s = l.rec.coordinator
+            ? await this.replaceCoordinator(l)
+            : await this.startSession({ op: "start_session", project_id: project.id, base: "default" });
           break;
         case "fork":
           s = await this.deriveSession(project, { from: l, forkFrom: await this.sessionFile(l), forkEntry: String(req.entryId) });
@@ -942,7 +1365,6 @@ export class Supervisor {
    * starts at that session's commit with its uncommitted changes applied.
    */
   private async deriveSession(project: Project, opts: { from?: Live; forkFrom: string; forkEntry?: string }): Promise<SessionSummary> {
-    if (this.running >= this.capacity) throw new Error(`at capacity: ${this.capacity} sessions are running`);
     const id = randomUUID();
     const now = Date.now();
     const src = opts.from?.rec;
@@ -998,7 +1420,7 @@ export class Supervisor {
       rec.worktree = wt;
     }
     this.index.put(rec);
-    const l: Live = { rec, state: "stopped", recent: [] };
+    const l = liveOf(rec);
     this.live.set(id, l);
     await this.ensureRunning(l);
     this.note(`${this.label(l)} started from ${opts.forkEntry ? "a fork" : src ? "a clone" : "an import"}`);
@@ -1007,6 +1429,7 @@ export class Supervisor {
   }
 
   async stopAll(): Promise<void> {
+    this.closing = true;
     clearInterval(this.reaper);
     this.watcher?.close();
     clearTimeout(this.rescanTimer);

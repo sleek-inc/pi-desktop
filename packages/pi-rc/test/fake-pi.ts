@@ -51,6 +51,7 @@ function handle(cmd: { id?: string; type: string; message?: string }) {
       if (cmd.message?.includes("write")) writeFileSync("fake-output.txt", "hello\n");
       out({ type: "agent_start" });
       out({ type: "message_start", message: { role: "user", content: cmd.message } });
+      if (cmd.message?.includes("hang")) return;
       for (const w of ["po", "ng"]) {
         out({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: w } });
       }

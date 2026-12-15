@@ -174,6 +174,13 @@ export async function worktreeWork(path: string, baseSha: string): Promise<Workt
   return { dirty: status.length > 0, commits: Number(count ?? 0) };
 }
 
+/** Move an untouched worktree's branch to where `base` is now. Returns its commit. */
+export async function updateWorktree(repo: string, path: string, base: string): Promise<string> {
+  const sha = await git(repo, ["rev-parse", "--verify", `${base}^{commit}`]);
+  await git(path, ["reset", "--keep", sha]);
+  return sha;
+}
+
 /** Remove a worktree and delete its branch. */
 export async function removeWorktree(repo: string, path: string, branch: string): Promise<void> {
   await gitOk(repo, ["worktree", "unlock", path]);

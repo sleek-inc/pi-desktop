@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use pi_client::{Conn, Identity, default_identity_path};
 use pi_protocol::Frame;
 use pi_protocol::app::{
-    AppRequest, BaseChoice, CloseAction, HostStatus, ProjectInfo, SessionSummary,
+    AppRequest, BaseChoice, CloseAction, HostStatus, ProjectInfo, SessionRole, SessionSummary,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -80,6 +80,14 @@ enum Cmd {
     Status,
     /// List a host's projects.
     Projects,
+    /// Talk to a project's coordinator, which starts threads for the work.
+    Ask {
+        project: String,
+        prompt: String,
+        /// Load (true) or ignore (false) the project's own .pi settings.
+        #[arg(long)]
+        trust: Option<bool>,
+    },
     /// List a project's sessions.
     Sessions { project: String },
     /// Start a session in a project and stream it until pi settles.
@@ -264,13 +272,40 @@ async fn main() -> Result<()> {
             let list: Vec<SessionSummary> = serde_json::from_value(v)?;
             for s in list {
                 println!(
-                    "{}  {:<8} {:<28} {}",
+                    "{}{} {:<8} {:<28} {}",
                     s.id,
+                    // The project's coordinator.
+                    if s.role == SessionRole::Coordinator {
+                        "*"
+                    } else {
+                        " "
+                    },
                     format!("{:?}", s.state).to_lowercase(),
-                    s.branch.as_deref().or(s.name.as_deref()).unwrap_or("-"),
-                    s.first_message.as_deref().unwrap_or("").replace('\n', " ")
+                    s.name.as_deref().or(s.branch.as_deref()).unwrap_or("-"),
+                    s.preview
+                        .as_deref()
+                        .or(s.first_message.as_deref())
+                        .unwrap_or("")
+                        .replace('\n', " ")
                 );
             }
+        }
+        Cmd::Ask {
+            project,
+            prompt,
+            trust,
+        } => {
+            let pid = c.project_id(&host, &project).await?;
+            let req = |prompt| AppRequest::OpenCoordinator {
+                project_id: pid.clone(),
+                prompt,
+                model: None,
+                trust,
+            };
+            let s: SessionSummary = c.call_as(&host, &req(None)).await?;
+            c.subscribe(&s.id, s.head_seq).await?;
+            let _: SessionSummary = c.call_as(&host, &req(Some(prompt))).await?;
+            stream(&mut c, &s.id, false, cli.json).await?;
         }
         Cmd::Start {
             project,

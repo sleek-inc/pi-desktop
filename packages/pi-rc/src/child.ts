@@ -14,6 +14,8 @@ export interface PiChildOptions {
   args: string[];
   env?: NodeJS.ProcessEnv;
   onRecord: (record: PiRecord) => void;
+  /** A message from the extension the supervisor loads into pi (`child/threads.ts`). */
+  onMessage?: (message: PiRecord) => void;
   onExit: (code: number | null, signal: NodeJS.Signals | null, stderrTail: string) => void;
 }
 
@@ -35,8 +37,10 @@ export class PiChild {
     this.proc = spawn(opts.pi.cmd, [...opts.pi.args, ...opts.args], {
       cwd: opts.cwd,
       env: opts.env ?? process.env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+      // The fourth is Node's IPC channel, for `child/threads.ts`.
+      stdio: ["pipe", "pipe", "pipe", "ipc"],
+    }) as ChildProcessWithoutNullStreams;
+    this.proc.on("message", (m) => opts.onMessage?.(m as PiRecord));
     this.proc.stdout.setEncoding("utf8").on("data", (chunk: string) => this.onData(chunk));
     this.proc.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       this.stderrTail = (this.stderrTail + chunk).slice(-4000);
@@ -85,6 +89,12 @@ export class PiChild {
   write(record: object): void {
     if (this.exited) throw new Error("pi is not running");
     this.proc.stdin.write(JSON.stringify(record) + "\n");
+  }
+
+  /** Send a message to the extension in pi. */
+  send(message: object): void {
+    if (this.exited || !this.proc.connected) throw new Error("pi is not running");
+    this.proc.send(message, () => {}); // a child that just went away reports through onExit
   }
 
   /** Send a command and wait for its `response` record. */

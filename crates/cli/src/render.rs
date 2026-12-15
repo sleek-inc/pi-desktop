@@ -65,6 +65,17 @@ impl Renderer {
                 let text = content_text(&rec["message"]["content"]);
                 self.line(&format!("\x1b[1m> {}\x1b[0m", text.trim()));
             }
+            // Passed between the coordinator and its threads.
+            "message_start"
+                if rec["message"]["role"] == "custom"
+                    && rec["message"]["customType"] == "pi-desktop" =>
+            {
+                let d = &rec["message"]["details"];
+                if let Some(text) = d["text"].as_str() {
+                    let from = d["from"]["title"].as_str().unwrap_or("the coordinator");
+                    self.line(&format!("\x1b[1m[{from}]\x1b[0m {}", text.trim()));
+                }
+            }
             "tool_execution_start" => {
                 let name = rec["toolName"].as_str().unwrap_or("tool");
                 let args = summarize(&rec["args"]);

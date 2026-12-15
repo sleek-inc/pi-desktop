@@ -396,7 +396,7 @@ function mirror(mode) {
   const addChild = chat.addChild;
   chat.addChild = function (c) {
     addChild.call(this, c);
-    if (!live || quiet || NATIVE.has(c.constructor?.name)) return;
+    if (!live || quiet || NATIVE.has(c.constructor?.name) || c.message?.customType === "pi-desktop") return;
     if (!printed.length) setTimeout(flushPrinted, 0);
     printed.push(c);
   };
@@ -450,7 +450,7 @@ function mirror(mode) {
     for (const e of mode.sessionManager.getBranch()) {
       if (e.type === "message") items.push(slim(e.message));
       else if (e.type === "compaction" || e.type === "branch_summary") items.push({ role: "summary", kind: e.type, text: e.summary ?? "" });
-      else if (e.type === "custom_message" && e.display) items.push(slim({ role: "custom", content: e.content }));
+      else if (e.type === "custom_message" && e.display) items.push(slim({ role: "custom", customType: e.customType, content: e.content, details: e.details }));
     }
     // One record has to fit in a relay frame: the newest messages win.
     let size = 0;
@@ -678,7 +678,10 @@ function slim(m) {
   const content = Array.isArray(m.content)
     ? m.content.map((p) => (p.type === "image" ? { type: "text", text: "[image]" } : p.type === "text" ? { ...p, text: cut(p.text) } : p))
     : cut(m.content);
-  return { ...m, content, details: m.details?.patch ? { patch: m.details.patch } : undefined };
+  const { patch, thread } = m.details ?? {};
+  // What the app itself draws from: patches, and messages and tools of `threads.ts`.
+  const details = m.customType === "pi-desktop" ? m.details : patch || thread ? { patch, thread } : undefined;
+  return { ...m, content, details };
 }
 
 const init = InteractiveMode.prototype.init;

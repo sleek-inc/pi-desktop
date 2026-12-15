@@ -7,6 +7,8 @@ import { WORKTREES_DIR } from "./scan.ts";
 export interface SessionRecord {
   id: string;
   projectId: string;
+  /** The project's coordinator. Every other session is a thread. */
+  coordinator?: boolean;
   name?: string;
   /** Where pi runs: the worktree, or the project folder for non-git projects. */
   cwd: string;
@@ -19,6 +21,14 @@ export interface SessionRecord {
   created: number;
   modified: number;
   firstMessage?: string;
+  /** The start of the latest reply. */
+  preview?: string;
+  /** The coordinator gave this thread its current task, and gets the result. */
+  report?: boolean;
+  /** For a coordinator: what happened in threads without it, told on its next turn. */
+  notes?: string[];
+  /** Where pi keeps the conversation. */
+  sessionFile?: string;
   /** GitHub pull request the worktree started from. */
   pullRequest?: number;
   /** pi's own session file, once pi moved the session to a new file (a fork). */

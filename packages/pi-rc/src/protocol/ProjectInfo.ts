@@ -8,4 +8,16 @@ id: string,
 /**
  * Folder name, or `org/repo` for a two-level scan.
  */
-name: string, git: boolean, running: number, };
+name: string, git: boolean, 
+/**
+ * Sessions with a live pi process.
+ */
+running: number, 
+/**
+ * Sessions with an agent run in progress.
+ */
+working: number, 
+/**
+ * Sessions that show a question or picker and wait for an answer.
+ */
+waiting: number, };
