@@ -5,4 +5,4 @@ import type { SessionSummary } from "./SessionSummary.ts";
 /**
  * Host-wide updates, the body of a [`crate::HostEvent`].
  */
-export type HostUpdate = { "kind": "projects", projects: Array<ProjectInfo>, } | { "kind": "session", session: SessionSummary, };
+export type HostUpdate = { "kind": "projects", projects: Array<ProjectInfo>, } | { "kind": "session", session: SessionSummary, } | { "kind": "ui", session_id: string, update: Record<string, unknown>, };

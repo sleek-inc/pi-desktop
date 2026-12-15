@@ -8,9 +8,4 @@ name: string, args?: string, description?: string,
 /**
  * `builtin`, `extension`, `prompt` or `skill`.
  */
-source: string, 
-/**
- * Built-ins: `full`, `adapted` (works, Pi Desktop's way) or `host`
- * (needs a terminal on the host).
- */
-support?: string, };
+source: string, };

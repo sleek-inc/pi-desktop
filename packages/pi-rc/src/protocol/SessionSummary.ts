@@ -9,4 +9,9 @@ branch?: string, base?: string,
 /**
  * Milliseconds since the Unix epoch.
  */
-modified: number, first_message?: string, head_seq: number, };
+modified: number, first_message?: string, head_seq: number, 
+/**
+ * The title of a picker or question pi is showing, so the session needs
+ * an answer.
+ */
+waiting?: string, };

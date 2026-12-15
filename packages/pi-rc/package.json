@@ -27,6 +27,7 @@
   },
   "files": [
     "src",
+    "child",
     "dist",
     "README.md"
   ],

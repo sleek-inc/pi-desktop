@@ -1,7 +1,8 @@
 //! A session's transcript, rebuilt from its event log (pi RPC records plus the
 //! supervisor's own). Pure data: the view renders it.
 
-use serde_json::Value;
+use crate::surface::{self, Line};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,14 +49,22 @@ pub enum Item {
         answer: Option<String>,
     },
     Notice {
+        level: Level,
         text: String,
     },
-    /// A slash command the host ran (pi's built-ins), with its markdown result.
-    Command {
-        input: String,
-        ok: bool,
-        text: String,
+    /// What pi or an extension printed into the conversation (`/session`,
+    /// `/hotkeys`, an extension's own message), as pi draws it.
+    Output {
+        lines: Vec<Line>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Level {
+    #[default]
+    Info,
+    Warning,
+    Error,
 }
 
 impl Item {
@@ -68,10 +77,14 @@ impl Item {
                 .map(|(_, t)| t.as_str())
                 .collect::<Vec<_>>()
                 .join("\n\n"),
-            Item::User { text } | Item::Notice { text } => text.clone(),
+            Item::User { text } | Item::Notice { text, .. } => text.clone(),
             Item::Tool { output, .. } => output.clone(),
             Item::Prompt { title, .. } => title.clone(),
-            Item::Command { text, .. } => text.clone(),
+            Item::Output { lines } => lines
+                .iter()
+                .map(|l| l.text.trim_end())
+                .collect::<Vec<_>>()
+                .join("\n"),
         }
     }
 
@@ -94,6 +107,8 @@ pub enum Change {
     None,
     Appended,
     Updated(usize),
+    /// Everything is different.
+    Reset,
 }
 
 /// Most tool output kept per item, from the end.
@@ -306,20 +321,31 @@ impl Transcript {
                 let detail = record["detail"].as_str().map(str::to_string);
                 self.state = Some(state.clone());
                 match state.as_str() {
-                    "crashed" => self.push(Item::Notice {
-                        text: format!(
+                    "crashed" => self.note(
+                        Level::Error,
+                        format!(
                             "pi stopped unexpectedly{}",
                             detail.map(|d| format!(": {d}")).unwrap_or_default()
                         ),
-                    }),
+                    ),
                     _ => Change::None,
                 }
             }
-            "rc_command" => self.push(Item::Command {
-                input: record["input"].as_str().unwrap_or("").to_string(),
-                ok: record["ok"].as_bool().unwrap_or(true),
-                text: record["text"].as_str().unwrap_or("").to_string(),
+            "rc_output" => self.push(Item::Output {
+                lines: surface::lines(&record["lines"]),
             }),
+            "rc_notice" => self.note(
+                match record["level"].as_str() {
+                    Some("error") => Level::Error,
+                    Some("warning") => Level::Warning,
+                    _ => Level::Info,
+                },
+                record["text"].as_str().unwrap_or(""),
+            ),
+            "rc_history" => {
+                self.load_history(record);
+                Change::Reset
+            }
             // `!command` run in the session's worktree.
             "rc_bash" => match record["status"].as_str().unwrap_or("") {
                 "start" => {
@@ -402,18 +428,15 @@ impl Transcript {
                     Change::Updated(i)
                 }
             },
-            "auto_retry_start" => self.push(Item::Notice {
-                text: "Retrying after a provider error…".into(),
-            }),
-            "compaction_start" => self.push(Item::Notice {
-                text: "Compacting the conversation…".into(),
-            }),
+            "auto_retry_start" => self.note(Level::Info, "Retrying after a provider error…"),
+            "compaction_start" => self.note(Level::Info, "Compacting the conversation…"),
+            "compaction_end" if record["result"].is_object() => {
+                self.note(Level::Info, "Compacted the conversation.")
+            }
             "extension_ui_request" => {
                 let method = record["method"].as_str().unwrap_or("");
                 match method {
-                    "notify" => self.push(Item::Notice {
-                        text: record["message"].as_str().unwrap_or("").to_string(),
-                    }),
+                    "notify" => self.note(Level::Info, record["message"].as_str().unwrap_or("")),
                     "select" | "confirm" | "input" | "editor" => self.push(Item::Prompt {
                         id: record["id"].as_str().unwrap_or("").to_string(),
                         method: method.to_string(),
@@ -449,6 +472,91 @@ impl Transcript {
             *answer = Some(text);
         }
         Some(i)
+    }
+
+    /// Replace the conversation with the branch pi is on now: after `/tree`,
+    /// an extension's session switch, or for a session with a past.
+    fn load_history(&mut self, record: &Value) {
+        self.items.clear();
+        self.tools.clear();
+        self.assistant = None;
+        if let Some(n) = record["omitted"].as_u64().filter(|n| *n > 0) {
+            self.note(Level::Info, format!("{n} earlier messages aren't shown."));
+        }
+        for m in record["items"].as_array().into_iter().flatten() {
+            match m["role"].as_str().unwrap_or("") {
+                "user" => {
+                    self.apply(0, &json!({"type": "message_start", "message": m}));
+                }
+                "assistant" => {
+                    self.apply(0, &json!({"type": "message_start", "message": m}));
+                    self.apply(0, &json!({"type": "message_end", "message": m}));
+                    for call in m["content"].as_array().into_iter().flatten() {
+                        if call["type"] == "toolCall" {
+                            self.apply(
+                                0,
+                                &json!({
+                                    "type": "tool_execution_start",
+                                    "toolCallId": call["id"],
+                                    "toolName": call["name"],
+                                    "args": call["arguments"],
+                                }),
+                            );
+                        }
+                    }
+                }
+                "toolResult" => {
+                    self.apply(
+                        0,
+                        &json!({
+                            "type": "tool_execution_end",
+                            "toolCallId": m["toolCallId"],
+                            "isError": m["isError"],
+                            "result": {"content": m["content"], "details": m["details"]},
+                        }),
+                    );
+                }
+                "bashExecution" => {
+                    self.apply(
+                        0,
+                        &json!({"type": "rc_bash", "status": "start", "command": m["command"], "exclude": m["excludeFromContext"]}),
+                    );
+                    self.apply(
+                        0,
+                        &json!({"type": "bash_execution_update", "delta": m["output"]}),
+                    );
+                    self.apply(
+                        0,
+                        &json!({"type": "rc_bash", "status": "done", "exitCode": m["exitCode"]}),
+                    );
+                }
+                "summary" => {
+                    let what = if m["kind"] == "compaction" {
+                        "Earlier messages, compacted"
+                    } else {
+                        "Another branch, summarized"
+                    };
+                    self.note(
+                        Level::Info,
+                        format!("{what}: {}", m["text"].as_str().unwrap_or("")),
+                    );
+                }
+                "custom" => {
+                    let text = content_text(&m["content"]);
+                    if !text.is_empty() {
+                        self.note(Level::Info, text);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn note(&mut self, level: Level, text: impl Into<String>) -> Change {
+        self.push(Item::Notice {
+            level,
+            text: text.into(),
+        })
     }
 
     fn push(&mut self, item: Item) -> Change {
@@ -559,7 +667,9 @@ mod tests {
             &json!({"type": "rc_session_state", "state": "crashed", "detail": "exit 1"}),
         );
         assert_eq!(t.state.as_deref(), Some("crashed"));
-        assert!(matches!(&t.items[1], Item::Notice { text } if text.contains("exit 1")));
+        assert!(
+            matches!(&t.items[1], Item::Notice { text, level: Level::Error } if text.contains("exit 1"))
+        );
     }
 
     #[test]
@@ -578,11 +688,9 @@ mod tests {
         let mut t = Transcript::default();
         t.apply(
             1,
-            &json!({"type": "rc_command", "input": "/session", "ok": true, "text": "| a | b |"}),
+            &json!({"type": "rc_output", "lines": ["\x1b[1mSession Info\x1b[22m  ", "ID"]}),
         );
-        assert!(
-            matches!(&t.items[0], Item::Command { input, ok: true, .. } if input == "/session")
-        );
+        assert_eq!(t.items[0].text(), "Session Info\nID");
         t.apply(
             2,
             &json!({"type": "rc_bash", "status": "start", "command": "ls", "exclude": false}),
@@ -610,6 +718,36 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn history_replaces_the_conversation() {
+        let mut t = Transcript::default();
+        t.apply(
+            1,
+            &json!({"type": "rc_notice", "level": "info", "text": "old"}),
+        );
+        let change = t.apply(
+            2,
+            &json!({"type": "rc_history", "reason": "switched", "omitted": 3, "items": [
+                {"role": "user", "content": [{"type": "text", "text": "list files"}]},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "Looking."},
+                    {"type": "toolCall", "id": "c1", "name": "bash", "arguments": {"command": "ls"}},
+                ]},
+                {"role": "toolResult", "toolCallId": "c1", "content": [{"type": "text", "text": "a"}], "isError": false},
+                {"role": "bashExecution", "command": "pwd", "output": "/x\n", "exitCode": 0},
+                {"role": "summary", "kind": "compaction", "text": "Earlier."},
+            ]}),
+        );
+        assert_eq!(change, Change::Reset);
+        assert_eq!(t.last_seq, 2);
+        assert_eq!(t.items.len(), 6);
+        assert!(matches!(&t.items[0], Item::Notice { text, .. } if text.starts_with("3 earlier")));
+        assert!(
+            matches!(&t.items[3], Item::Tool { output, status: ToolStatus::Done, .. } if output == "a")
+        );
+        assert!(matches!(&t.items[4], Item::Tool { output, .. } if output == "/x\n"));
     }
 
     #[test]

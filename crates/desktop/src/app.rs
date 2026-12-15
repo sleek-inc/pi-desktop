@@ -2,14 +2,16 @@
 //! the middle, the selected session's transcript and composer on the right.
 //! There are no free-floating chats: every session belongs to a project.
 
+mod mirror;
+
 use crate::config::{self, Settings};
-use crate::transcript::{Change, Item, ToolStatus, Transcript};
+use crate::surface::{self, SessionUi};
+use crate::transcript::{Change, Item, Level, ToolStatus, Transcript};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffParseOptions, DiffState};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::text::TextView;
@@ -60,15 +62,32 @@ pub struct AppView {
     tool_diffs: HashMap<String, Entity<DiffState>>,
     /// Model and thinking level of running sessions.
     session_model: HashMap<String, (String, String)>,
-    /// `provider/id` of every model the host offers.
-    models: Vec<String>,
     /// Inputs for extension prompts that want text, by prompt id.
     prompt_inputs: HashMap<String, Entity<InputState>>,
     finishing: bool,
     /// Prompt ids whose text input is created on the next render.
     pending_inputs: Vec<String>,
-    /// Slash commands for the selected project and session.
-    commands: Option<CommandList>,
+    /// The selected project's slash commands, for a prompt without a session.
+    commands: Vec<CommandInfo>,
+    /// What pi shows around the prompt, by session.
+    ui: HashMap<String, SessionUi>,
+    /// The keyboard goes to pi while this has focus.
+    ui_focus: FocusHandle,
+    ui_took_keys: bool,
+    /// Columns and rows pi draws for.
+    grid: (usize, usize),
+    keys: Vec<String>,
+    keys_busy: bool,
+    wheel: f32,
+    completion: Option<mirror::Completion>,
+    completion_asked: u64,
+    prompt_edit: Option<mirror::PromptEdit>,
+    /// The shown session was just opened, so pi's prompt text counts.
+    opening: bool,
+    /// Text a completion or pi put into the prompt.
+    filled_in: Option<String>,
+    /// Unsent text of sessions that aren't shown.
+    drafts: HashMap<String, String>,
 }
 
 fn state_label(s: SessionState) -> &'static str {
@@ -115,19 +134,10 @@ impl AppView {
 
         let mut subs = vec![cx.observe(&scroller, |_, _, cx| cx.notify())];
         subs.push(
-            cx.subscribe_in(&prompt, window, |this, _, event, window, cx| {
-                match event {
-                    InputEvent::PressEnter { shift: false, .. } => this.send(false, window, cx),
-                    // The command menu follows what's typed.
-                    InputEvent::Change => {
-                        if this.commands.is_none() && this.prompt.read(cx).value().starts_with('/')
-                        {
-                            this.load_commands(cx);
-                        }
-                        cx.notify();
-                    }
-                    _ => {}
-                }
+            cx.subscribe_in(&prompt, window, |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => this.send(false, window, cx),
+                InputEvent::Change => this.on_prompt_change(cx),
+                _ => {}
             }),
         );
         subs.push(
@@ -137,6 +147,8 @@ impl AppView {
                 }
             }),
         );
+
+        subs.extend(Self::start_mirror(window, cx));
 
         let paired = Identity::load_or_create(config::identity_path(), &device_name())
             .map(|i| !i.hosts().is_empty())
@@ -167,9 +179,21 @@ impl AppView {
             unread: HashSet::new(),
             tool_diffs: HashMap::new(),
             session_model: HashMap::new(),
-            models: vec![],
             prompt_inputs: HashMap::new(),
-            commands: None,
+            commands: vec![],
+            ui: HashMap::new(),
+            ui_focus: cx.focus_handle(),
+            ui_took_keys: false,
+            grid: (0, 0),
+            keys: vec![],
+            keys_busy: false,
+            wheel: 0.,
+            completion: None,
+            completion_asked: 0,
+            prompt_edit: None,
+            opening: false,
+            filled_in: None,
+            drafts: HashMap::new(),
             finishing: false,
             pending_inputs: vec![],
             _subscriptions: subs,
@@ -277,6 +301,8 @@ impl AppView {
                     if let Some(p) = self.project.clone() {
                         self.load_sessions(&p, cx);
                     }
+                    self.keys_busy = false;
+                    self.watch(false, cx);
                 }
                 self.conn = state;
             }
@@ -305,7 +331,28 @@ impl AppView {
                 HostUpdate::Projects { projects } => {
                     self.projects.insert(host_id, projects);
                 }
+                HostUpdate::Ui { session_id, update } => {
+                    self.on_ui_update(session_id, &update, cx);
+                }
                 HostUpdate::Session { session } => {
+                    let shown = self.session.as_ref() == Some(&session.id);
+                    let (sid, state) = (session.id.clone(), session.state);
+                    if matches!(state, SessionState::Stopped | SessionState::Crashed) {
+                        self.ui.remove(&sid);
+                    }
+                    let asks = session.waiting.clone();
+                    let asked_before = self
+                        .sessions
+                        .get(&session.project_id)
+                        .and_then(|l| l.iter().find(|s| s.id == sid))
+                        .is_some_and(|s| s.waiting.is_some());
+                    if let Some(question) = asks
+                        && !asked_before
+                        && !shown
+                    {
+                        let title = self.session_title(&session);
+                        notify("pi needs an answer", &format!("{title}: {question}"));
+                    }
                     let list = self.sessions.entry(session.project_id.clone()).or_default();
                     let changed_state = match list.iter_mut().find(|s| s.id == session.id) {
                         Some(s) => {
@@ -321,6 +368,9 @@ impl AppView {
                     // Running counts on the project list follow session states.
                     if changed_state {
                         self.load_projects(&host_id, cx);
+                        if shown && state == SessionState::Idle {
+                            self.load_model(&sid, cx);
+                        }
                     }
                 }
             },
@@ -338,6 +388,7 @@ impl AppView {
                 let touched = match change {
                     Change::Appended => before..after,
                     Change::Updated(i) => i..i + 1,
+                    Change::Reset => 0..after,
                     Change::None => 0..0,
                 };
                 for i in touched {
@@ -370,7 +421,7 @@ impl AppView {
                 let shown = self.session.as_deref() == Some(event.session_id.as_str());
                 if settled && !shown {
                     self.unread.insert(event.session_id.clone());
-                    notify_settled(&self.session_title_by_id(&event.session_id));
+                    notify("pi is done", &self.session_title_by_id(&event.session_id));
                 }
                 if shown {
                     self.scroller.update(cx, |s, cx| match change {
@@ -380,6 +431,7 @@ impl AppView {
                         Change::Updated(i) => {
                             let _ = s.remeasure_items(i..i + 1, cx);
                         }
+                        Change::Reset => s.reset(after, cx),
                         Change::None => {}
                     });
                 }
@@ -535,72 +587,16 @@ impl AppView {
     }
 
     fn select_project(&mut self, id: String, cx: &mut Context<Self>) {
+        self.leave_session(None, cx);
         self.project = Some(id.clone());
-        self.session = None;
-        self.commands = None;
+        self.commands.clear();
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
         self.load_sessions(&id, cx);
         cx.notify();
     }
 
-    /// Built-ins plus the session's extension, template and skill commands.
-    fn load_commands(&mut self, cx: &mut Context<Self>) {
-        let (Some(host), Some(project)) = (self.host.clone(), self.project.clone()) else {
-            return;
-        };
-        let req = AppRequest::ListCommands {
-            project_id: project,
-            session_id: self.session.clone(),
-        };
-        self.call(&host, req, cx, |view, r: anyhow::Result<CommandList>, _| {
-            if let Ok(list) = r {
-                view.commands = Some(list);
-            }
-        });
-    }
-
-    /// Commands matching what's typed after `/`, before any space.
-    fn command_matches(&self, cx: &App) -> Vec<CommandInfo> {
-        let text = self.prompt.read(cx).value();
-        let Some(q) = text.strip_prefix('/') else {
-            return vec![];
-        };
-        if q.contains(char::is_whitespace) {
-            return vec![];
-        }
-        let Some(list) = &self.commands else {
-            return vec![];
-        };
-        let q = q.to_lowercase();
-        let mut out: Vec<CommandInfo> = list
-            .commands
-            .iter()
-            .chain(list.builtins.iter())
-            .filter(|c| c.name.to_lowercase().starts_with(&q))
-            .cloned()
-            .collect();
-        if out.len() < 8 {
-            let more: Vec<CommandInfo> = list
-                .commands
-                .iter()
-                .chain(list.builtins.iter())
-                .filter(|c| {
-                    !c.name.to_lowercase().starts_with(&q) && c.name.to_lowercase().contains(&q)
-                })
-                .cloned()
-                .collect();
-            out.extend(more);
-        }
-        out.truncate(8);
-        out
-    }
-
     /// What a command's response asks this device to do.
-    fn apply_command_result(&mut self, data: &serde_json::Value, cx: &mut Context<Self>) {
-        if let Some(text) = data["copy"].as_str() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-            self.notice = Some((false, "Copied the last reply to the clipboard.".into()));
-        }
+    fn apply_command_result(&mut self, data: &serde_json::Value) {
         if let (Some(name), Some(b64)) = (
             data["download"]["name"].as_str(),
             data["download"]["base64"].as_str(),
@@ -610,22 +606,29 @@ impl AppView {
                 Err(e) => (true, format!("Couldn't save {name}: {e}").into()),
             });
         }
-        if let Some(id) = data["switch_to"].as_str() {
-            let id = id.to_string();
-            if let Some(p) = self.project.clone() {
-                self.load_sessions(&p, cx);
-            }
-            self.select_session(id, cx);
+    }
+
+    /// Stop following the shown session, keeping its unsent text, and show
+    /// `next`'s in the prompt.
+    fn leave_session(&mut self, next: Option<&str>, cx: &mut Context<Self>) {
+        let old = self.session.take();
+        if old.as_deref() == next {
+            return;
         }
+        if let (Some(old), Some(c)) = (&old, &self.client) {
+            c.unsubscribe(old);
+        }
+        let text = self.prompt.read(cx).value().to_string();
+        self.drafts.insert(old.unwrap_or_default(), text);
+        let draft = self.drafts.remove(next.unwrap_or_default());
+        self.edit_prompt(draft.unwrap_or_default(), None, false);
+        self.completion = None;
+        self.keys.clear();
+        self.ui_took_keys = false;
     }
 
     fn select_session(&mut self, id: String, cx: &mut Context<Self>) {
-        if let Some(old) = self.session.take()
-            && let Some(c) = &self.client
-            && old != id
-        {
-            c.unsubscribe(&old);
-        }
+        self.leave_session(Some(&id), cx);
         let t = self.transcripts.entry(id.clone()).or_default();
         let (count, after) = (t.items.len(), t.last_seq);
         self.scroller.update(cx, |s, cx| s.reset(count, cx));
@@ -635,8 +638,8 @@ impl AppView {
         self.unread.remove(&id);
         self.session = Some(id.clone());
         self.load_model(&id, cx);
-        self.commands = None;
-        self.load_commands(cx);
+        self.opening = true;
+        self.watch(false, cx);
         cx.notify();
     }
 
@@ -666,13 +669,18 @@ impl AppView {
 
     fn send(&mut self, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.prompt.read(cx).value().trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() || self.project.is_none() {
             return;
         }
+        self.prompt.update(cx, |s, cx| s.set_value("", window, cx));
+        self.on_prompt_change(cx);
+        self.submit(text, steer, cx);
+    }
+
+    fn submit(&mut self, text: String, steer: bool, cx: &mut Context<Self>) {
         let (Some(host), Some(project)) = (self.host.clone(), self.project.clone()) else {
             return;
         };
-        self.prompt.update(cx, |s, cx| s.set_value("", window, cx));
         self.notice = None;
         match self.session.clone() {
             Some(sid) => {
@@ -689,8 +697,8 @@ impl AppView {
                         command,
                     },
                     cx,
-                    |view, r: anyhow::Result<serde_json::Value>, cx| match r {
-                        Ok(data) => view.apply_command_result(&data, cx),
+                    |view, r: anyhow::Result<serde_json::Value>, _| match r {
+                        Ok(data) => view.apply_command_result(&data),
                         Err(e) => view.notice = Some((true, format!("Couldn't send: {e}").into())),
                     },
                 );
@@ -759,9 +767,8 @@ impl AppView {
             .unwrap_or_else(|| "A session".into())
     }
 
-    /// Model and thinking level of a session whose pi is running, and the
-    /// models it can switch to. Stopped sessions are left alone, since asking
-    /// would start pi.
+    /// Model and thinking level of a session whose pi is running. Stopped
+    /// sessions are left alone, since asking would start pi.
     fn load_model(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(host) = self.host.clone() else {
             return;
@@ -792,74 +799,6 @@ impl AppView {
                         .unwrap_or_default();
                     let thinking = state["thinkingLevel"].as_str().unwrap_or("").to_string();
                     view.session_model.insert(id, (model, thinking));
-                }
-            },
-        );
-        if self.models.is_empty() {
-            self.call(
-                &host,
-                AppRequest::Rpc {
-                    session_id: sid.into(),
-                    command: json!({"type": "get_available_models"}),
-                },
-                cx,
-                |view, r: anyhow::Result<serde_json::Value>, _| {
-                    if let Ok(v) = r {
-                        let list = v.get("models").unwrap_or(&v);
-                        view.models = list
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|m| {
-                                Some(format!("{}/{}", m["provider"].as_str()?, m["id"].as_str()?))
-                            })
-                            .collect();
-                    }
-                },
-            );
-        }
-    }
-
-    fn set_model(&mut self, model: String, cx: &mut Context<Self>) {
-        let (Some(host), Some(sid)) = (self.host.clone(), self.session.clone()) else {
-            return;
-        };
-        let Some((provider, id)) = model.split_once('/') else {
-            return;
-        };
-        let command = json!({"type": "set_model", "provider": provider, "modelId": id});
-        self.call(
-            &host,
-            AppRequest::Rpc {
-                session_id: sid.clone(),
-                command,
-            },
-            cx,
-            move |view, r: anyhow::Result<serde_json::Value>, _| match r {
-                Ok(_) => view.session_model.entry(sid).or_default().0 = model,
-                Err(e) => {
-                    view.notice = Some((true, format!("Couldn't switch the model: {e}").into()))
-                }
-            },
-        );
-    }
-
-    fn set_thinking(&mut self, level: &'static str, cx: &mut Context<Self>) {
-        let (Some(host), Some(sid)) = (self.host.clone(), self.session.clone()) else {
-            return;
-        };
-        let command = json!({"type": "set_thinking_level", "level": level});
-        self.call(
-            &host,
-            AppRequest::Rpc {
-                session_id: sid.clone(),
-                command,
-            },
-            cx,
-            move |view, r: anyhow::Result<serde_json::Value>, _| match r {
-                Ok(_) => view.session_model.entry(sid).or_default().1 = level.to_string(),
-                Err(e) => {
-                    view.notice = Some((true, format!("Couldn't change thinking: {e}").into()))
                 }
             },
         );
@@ -1005,11 +944,7 @@ impl AppView {
     }
 
     fn new_session(&mut self, cx: &mut Context<Self>) {
-        if let Some(old) = self.session.take()
-            && let Some(c) = &self.client
-        {
-            c.unsubscribe(&old);
-        }
+        self.leave_session(None, cx);
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
         cx.notify();
     }
@@ -1264,12 +1199,26 @@ impl AppView {
                             .gap_1()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(div().size(px(6.)).rounded_full().bg(state_color))
-                            .child(state_label(s.state))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(state_color),
+                            )
+                            .child(match &s.waiting {
+                                Some(_) => div()
+                                    .flex_none()
+                                    .text_color(theme.warning)
+                                    .child("needs an answer"),
+                                None => div().child(state_label(s.state)),
+                            })
                             .when(self.unread.contains(&s.id), |el| {
                                 el.child(div().text_color(theme.primary).child("· new"))
                             })
-                            .when_some(s.branch.clone(), |el, b| el.child(format!("· {b}"))),
+                            .when_some(s.branch.clone(), |el, b| {
+                                el.child(div().min_w_0().truncate().child(format!("· {b}")))
+                            }),
                     )
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.select_session(id.clone(), cx)),
@@ -1279,7 +1228,13 @@ impl AppView {
         col
     }
 
-    fn render_row(&self, ix: usize, view: &WeakEntity<AppView>, cx: &App) -> AnyElement {
+    fn render_row(
+        &self,
+        ix: usize,
+        view: &WeakEntity<AppView>,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
         let theme = cx.theme();
         let Some(sid) = &self.session else {
             return div().into_any_element();
@@ -1394,7 +1349,7 @@ impl AppView {
                                     div()
                                         .flex_1()
                                         .truncate()
-                                        .font_family("monospace")
+                                        .font_family(theme.mono_font_family.clone())
                                         .text_color(theme.muted_foreground)
                                         .child(args.clone()),
                                 ),
@@ -1415,7 +1370,7 @@ impl AppView {
                                     .border_t_1()
                                     .border_color(theme.border)
                                     .text_xs()
-                                    .font_family("monospace")
+                                    .font_family(theme.mono_font_family.clone())
                                     .text_color(theme.muted_foreground)
                                     .whitespace_normal()
                                     .child(preview),
@@ -1526,107 +1481,43 @@ impl AppView {
                 }
                 row.child(card).into_any_element()
             }
-            Item::Notice { text } => row
+            Item::Notice { level, text } => row
                 .child(
                     div()
                         .text_sm()
-                        .text_color(theme.muted_foreground)
+                        .text_color(match level {
+                            Level::Info => theme.muted_foreground,
+                            Level::Warning => theme.warning,
+                            Level::Error => theme.danger,
+                        })
                         .child(text.clone()),
                 )
                 .into_any_element(),
-            Item::Command { input, ok, text } => row
-                .child(
-                    v_flex()
-                        .gap_2()
+            Item::Output { lines } => {
+                let (inner, _) = surface::framed(lines);
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("output-{sid}-{ix}")))
+                        .w_full()
+                        .overflow_x_scroll()
                         .p_3()
                         .rounded_md()
                         .border_1()
-                        .border_color(if *ok { theme.border } else { theme.warning })
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_family("monospace")
-                                .text_color(theme.muted_foreground)
-                                .child(input.clone()),
-                        )
-                        .child(TextView::markdown(
-                            SharedString::from(format!("cmd-{sid}-{ix}")),
-                            text.clone(),
+                        .border_color(theme.border)
+                        .child(surface::draw(
+                            format!("lines-{sid}-{ix}"),
+                            inner,
+                            None,
+                            window,
+                            cx,
                         )),
                 )
-                .into_any_element(),
-        }
-    }
-
-    fn render_command_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let matches = self.command_matches(cx);
-        if matches.is_empty() {
-            return div().into_any_element();
-        }
-        let theme = cx.theme();
-        let mut menu = v_flex()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .py_1();
-        for c in matches {
-            let name = c.name.clone();
-            let host_only = c.support.as_deref() == Some("host");
-            let tag = match c.source.as_str() {
-                "builtin" => "pi",
-                "extension" => "extension",
-                "prompt" => "template",
-                "skill" => "skill",
-                other => other,
+                .into_any_element()
             }
-            .to_string();
-            menu = menu.child(
-                h_flex()
-                    .id(SharedString::from(format!("cmd-menu-{}", c.name)))
-                    .px_3()
-                    .py_1()
-                    .gap_2()
-                    .text_sm()
-                    .cursor_pointer()
-                    .hover(|el| el.bg(theme.list_hover))
-                    .child(div().font_family("monospace").child(format!("/{}", c.name)))
-                    .when_some(c.args.clone(), |el, a| {
-                        el.child(div().text_color(theme.muted_foreground).child(a))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_color(theme.muted_foreground)
-                            .child(c.description.clone().unwrap_or_default()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if host_only {
-                                theme.warning
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(if host_only {
-                                "host terminal".to_string()
-                            } else {
-                                tag
-                            }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let text = format!("/{name} ");
-                        this.prompt
-                            .update(cx, |s, cx| s.set_value(text, window, cx));
-                        cx.notify();
-                    })),
-            );
         }
-        menu.into_any_element()
     }
 
-    fn render_main(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_main(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let summary = self.current_session().cloned();
         let transcript = self.session.as_ref().and_then(|s| self.transcripts.get(s));
@@ -1680,30 +1571,15 @@ impl AppView {
                     .and_then(|s| self.session_model.get(s))
                     .cloned(),
                 |el, (model, thinking)| {
-                    let models = self.models.clone();
-                    let view = cx.entity().downgrade();
-                    let view2 = view.clone();
+                    // pi's own pickers.
                     el.child(
                         Button::new("model")
                             .small()
                             .ghost()
                             .label(model.rsplit('/').next().unwrap_or(&model).to_string())
-                            .dropdown_menu(move |mut menu, _, _| {
-                                for m in &models {
-                                    let view = view.clone();
-                                    let pick = m.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(m.clone())
-                                            .checked(*m == model)
-                                            .on_click(move |_, _, cx| {
-                                                let pick = pick.clone();
-                                                let _ =
-                                                    view.update(cx, |v, cx| v.set_model(pick, cx));
-                                            }),
-                                    );
-                                }
-                                menu.max_h(px(420.)).scrollable(true)
-                            }),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.submit("/model".into(), false, cx)
+                            })),
                     )
                     .child(
                         Button::new("thinking")
@@ -1714,20 +1590,9 @@ impl AppView {
                             } else {
                                 format!("thinking: {thinking}")
                             })
-                            .dropdown_menu(move |mut menu, _, _| {
-                                for level in ["off", "minimal", "low", "medium", "high", "xhigh"] {
-                                    let view = view2.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(level)
-                                            .checked(thinking == level)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = view
-                                                    .update(cx, |v, cx| v.set_thinking(level, cx));
-                                            }),
-                                    );
-                                }
-                                menu
-                            }),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.submit("/thinking".into(), false, cx)
+                            })),
                     )
                 },
             )
@@ -1756,9 +1621,9 @@ impl AppView {
             MessageScroller::new(
                 "transcript",
                 self.scroller.clone(),
-                move |ix, _window, cx| {
+                move |ix, window, cx| {
                     view.upgrade()
-                        .map(|v| v.read(cx).render_row(ix, &view, cx))
+                        .map(|v| v.read(cx).render_row(ix, &view, window, cx))
                         .unwrap_or_else(|| div().into_any_element())
                 },
             )
@@ -1776,8 +1641,12 @@ impl AppView {
                         .child(Spinner::new().small())
                         .child("Creating a worktree and starting pi…")
                         .into_any_element()
-                } else if self.session.is_some() {
+                } else if summary.as_ref().is_some_and(|s| s.head_seq > 0)
+                    && transcript.is_none_or(|t| t.last_seq == 0)
+                {
                     div().child("Loading the session…").into_any_element()
+                } else if self.session.is_some() {
+                    div().child("Write a message to begin.").into_any_element()
                 } else if self.project.is_some() {
                     div()
                         .child("Write a message to start a session in its own worktree.")
@@ -1790,6 +1659,8 @@ impl AppView {
                 .into_any_element()
         };
 
+        let prompt = self.render_composer(running, cx);
+        let prompt = self.render_prompt(prompt, window, cx);
         let composer = v_flex()
             .flex_none()
             .p_3()
@@ -1864,7 +1735,24 @@ impl AppView {
                         ),
                 )
             })
-            .child(self.render_command_menu(cx))
+            .child(prompt);
+
+        v_flex()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .relative()
+            .child(header)
+            .children(self.render_pi_header(window, cx))
+            .child(body)
+            .child(composer)
+            .children(self.render_overlays(window, cx))
+    }
+
+    fn render_composer(&self, running: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        v_flex()
+            .gap_2()
             .child(Textarea::new(&self.prompt))
             .child(
                 h_flex()
@@ -1899,15 +1787,8 @@ impl AppView {
                                 cx.listener(|this, _, window, cx| this.send(false, window, cx)),
                             ),
                     ),
-            );
-
-        v_flex()
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            .child(header)
-            .child(body)
-            .child(composer)
+            )
+            .into_any_element()
     }
 }
 
@@ -1926,12 +1807,13 @@ impl Render for AppView {
         if self.settings.relay.is_empty() || !self.paired || self.pairing_open {
             return root.child(self.render_setup(cx));
         }
+        self.sync_mirror(window, cx);
         root.child(
             h_flex()
                 .size_full()
                 .child(self.render_sidebar(cx))
                 .child(self.render_sessions(cx))
-                .child(self.render_main(cx)),
+                .child(self.render_main(window, cx)),
         )
     }
 }
@@ -2042,13 +1924,13 @@ fn open_changes_sheet(
     });
 }
 
-/// Tell the desktop that a session in the background finished.
-fn notify_settled(title: &str) {
+/// Tell the desktop about a session in the background.
+fn notify(summary: &'static str, title: &str) {
     let title = title.to_string();
     std::thread::spawn(move || {
         let _ = notify_rust::Notification::new()
             .appname("Pi Desktop")
-            .summary("pi is done")
+            .summary(summary)
             .body(&title)
             .show();
     });

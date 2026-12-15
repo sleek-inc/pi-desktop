@@ -331,26 +331,22 @@ async fn main() -> Result<()> {
                 )
                 .await?;
             if data["disposition"] == "handled" {
-                // A command the host or an extension ran: print what it logged, no run follows.
+                // A command pi or an extension ran: print what it logged, no run follows.
                 let mut r = render::Renderer::new(cli.json);
-                let mut printed = false;
+                // What it prints can come just after the answer.
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let now = c.find_session(&host, &s.id).await?;
                 for f in c.take_backlog() {
                     if let Frame::Event(ev) = f
                         && ev.session_id == s.id
                     {
                         let opened = c.open_event(&ev).await?;
                         r.event(&opened);
-                        printed = true;
                     }
                 }
-                if !printed {
-                    eprintln!(
-                        "handled by an extension; follow it with `pdctl attach`, and answer its questions in Pi Desktop"
-                    );
-                }
                 println!();
-                if let Some(text) = data["copy"].as_str() {
-                    println!("{text}");
+                if let Some(question) = now.waiting {
+                    eprintln!("pi shows “{question}” and waits; answer it in Pi Desktop");
                 }
                 if let (Some(name), Some(b64)) = (
                     data["download"]["name"].as_str(),
@@ -360,9 +356,6 @@ async fn main() -> Result<()> {
                     let file = std::path::Path::new(name).file_name().unwrap_or_default();
                     std::fs::write(file, base64::engine::general_purpose::STANDARD.decode(b64)?)?;
                     eprintln!("saved {}", file.to_string_lossy());
-                }
-                if let Some(id) = data["switch_to"].as_str() {
-                    eprintln!("new session {id}: pdctl attach {}", &id[..8.min(id.len())]);
                 }
             } else {
                 stream(&mut c, &s.id, false, cli.json).await?;

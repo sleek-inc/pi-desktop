@@ -69,14 +69,11 @@ pub enum AppRequest {
         #[ts(optional)]
         pull_request: Option<u32>,
     },
-    /// Slash commands a session can run: pi's built-ins as the host runs
-    /// them, plus the session's extension, prompt-template and skill commands
-    /// (those are known once pi has run in the project).
+    /// Slash commands of a project, for a prompt without a session: pi's
+    /// built-ins, plus extension, prompt-template and skill commands once pi
+    /// has run in the project. Sessions complete with `rc_complete`.
     ListCommands {
         project_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        session_id: Option<String>,
     },
     /// Open pull requests of a project, through the GitHub CLI on the host.
     ListPullRequests {
@@ -89,6 +86,15 @@ pub enum AppRequest {
     /// Forward one pi RPC command (`docs/rpc-commands.md`) to the session's
     /// pi process. Resumes the session first if it is not running.
     Rpc {
+        session_id: String,
+        #[ts(type = "Record<string, unknown>")]
+        command: serde_json::Value,
+    },
+    /// Drive pi's own interface in a session: what the app shows, keys,
+    /// clicks, completions. The commands are the `rc_*` handlers in
+    /// `packages/pi-rc/child/pi-child.mjs`; what pi draws comes back in
+    /// [`HostUpdate::Ui`].
+    UiCommand {
         session_id: String,
         #[ts(type = "Record<string, unknown>")]
         command: serde_json::Value,
@@ -168,17 +174,11 @@ pub struct CommandInfo {
     pub description: Option<String>,
     /// `builtin`, `extension`, `prompt` or `skill`.
     pub source: String,
-    /// Built-ins: `full`, `adapted` (works, Pi Desktop's way) or `host`
-    /// (needs a terminal on the host).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub support: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct CommandList {
-    pub builtins: Vec<CommandInfo>,
     pub commands: Vec<CommandInfo>,
 }
 
@@ -276,6 +276,11 @@ pub struct SessionSummary {
     pub first_message: Option<String>,
     #[ts(type = "number")]
     pub head_seq: u64,
+    /// The title of a picker or question pi is showing, so the session needs
+    /// an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub waiting: Option<String>,
 }
 
 /// Host-wide updates, the body of a [`crate::HostEvent`].
@@ -283,8 +288,20 @@ pub struct SessionSummary {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(export)]
 pub enum HostUpdate {
-    Projects { projects: Vec<ProjectInfo> },
-    Session { session: SessionSummary },
+    Projects {
+        projects: Vec<ProjectInfo>,
+    },
+    Session {
+        session: SessionSummary,
+    },
+    /// What a session's interface shows now; not kept in its log. One of
+    /// `ui` (the regions that changed, as lines with ANSI colors),
+    /// `clipboard` (text pi copied) or `switch_to` (a session to open).
+    Ui {
+        session_id: String,
+        #[ts(type = "Record<string, unknown>")]
+        update: serde_json::Value,
+    },
 }
 
 /// Session-log records written by the supervisor rather than pi. They share

@@ -27,6 +27,8 @@ export interface SessionRecord {
   forkFrom?: string;
   /** One-shot: then fork again from this entry (an earlier user message). */
   forkEntry?: string;
+  /** pi has run for it, so pi knows its model. */
+  started?: boolean;
   /** Last seq this host assigned in the session's log. */
   seq: number;
 }

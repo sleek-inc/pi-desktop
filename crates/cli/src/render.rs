@@ -75,15 +75,25 @@ impl Renderer {
                     self.line(&format!("\x1b[31m  ✗ {}\x1b[0m", summarize(&rec["result"])));
                 }
             }
-            "rc_command" => {
-                let input = rec["input"].as_str().unwrap_or("");
+            // pi's own lines, colors included.
+            "rc_output" => {
+                for l in rec["lines"].as_array().into_iter().flatten() {
+                    self.line(&format!("{}\x1b[0m", l.as_str().unwrap_or("").trim_end()));
+                }
+            }
+            "rc_notice" => {
                 let text = rec["text"].as_str().unwrap_or("");
-                let mark = if rec["ok"].as_bool() == Some(false) {
-                    "\x1b[33m"
-                } else {
-                    "\x1b[1m"
-                };
-                self.line(&format!("{mark}{input}\x1b[0m\n{text}"));
+                match rec["level"].as_str() {
+                    Some("error") => self.line(&format!("\x1b[31m{text}\x1b[0m")),
+                    Some("warning") => self.line(&format!("\x1b[33m{text}\x1b[0m")),
+                    _ => self.line(&dim(text)),
+                }
+            }
+            "rc_history" => {
+                let n = rec["items"].as_array().map_or(0, Vec::len);
+                self.line(&dim(&format!(
+                    "[the conversation is now a branch with {n} messages]"
+                )));
             }
             "rc_bash" if rec["status"] == "start" => {
                 let bang = if rec["exclude"].as_bool() == Some(true) {

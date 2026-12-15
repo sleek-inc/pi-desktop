@@ -3,6 +3,7 @@
 mod app;
 mod config;
 mod links;
+mod surface;
 mod transcript;
 
 use gpui_kit::*;

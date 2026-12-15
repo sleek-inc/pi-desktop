@@ -18,7 +18,7 @@ export interface PiChildOptions {
 }
 
 /**
- * One `pi --mode rpc` child. Splits stdout strictly on LF (not on U+2028 or
+ * One pi process that speaks JSON lines. Splits stdout strictly on LF (not on U+2028 or
  * U+2029, which Node's readline would) and correlates responses by id.
  */
 export class PiChild {
@@ -32,7 +32,7 @@ export class PiChild {
 
   constructor(opts: PiChildOptions) {
     this.opts = opts;
-    this.proc = spawn(opts.pi.cmd, [...opts.pi.args, "--mode", "rpc", ...opts.args], {
+    this.proc = spawn(opts.pi.cmd, [...opts.pi.args, ...opts.args], {
       cwd: opts.cwd,
       env: opts.env ?? process.env,
       stdio: ["pipe", "pipe", "pipe"],

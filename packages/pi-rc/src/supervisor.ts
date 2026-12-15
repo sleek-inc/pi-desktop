@@ -1,10 +1,10 @@
 import { spawn as spawnProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, type FSWatcher, mkdirSync, readFileSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { PiChild, type PiCommand, type PiRecord } from "./child.ts";
-import { BUILTIN_NAMES, BUILTINS, HOTKEYS, hostOnly, parseSlash } from "./commands.ts";
 import {
   git,
   baseBranchName,
@@ -22,6 +22,7 @@ import {
   unlockWorktree,
   worktreeWork,
 } from "./git.ts";
+import { loadPiInternals, type PiInternals } from "./pi-internals.ts";
 import { type Project, scanProjects, WORKTREES_DIR } from "./scan.ts";
 import {
   type HostIdentity,
@@ -37,6 +38,7 @@ import {
 import {
   type AppRequest,
   type AppResult,
+  type CommandInfo,
   type Event,
   type HostStatus,
   type HostUpdate,
@@ -71,22 +73,20 @@ export interface SupervisorOptions {
   log?: (msg: string) => void;
   /** Stop pi processes idle this many minutes (0 keeps them). Defaults to the root config, then 30. */
   idleMinutes?: number;
-  /** pi's package folder, for `/changelog`. */
+  /**
+   * pi's package folder. With it, sessions run pi's own interactive mode, so
+   * everything pi and its extensions draw around the prompt reaches the app.
+   * Without it they run in RPC mode, which has none of that.
+   */
   piPackageDir?: string;
 }
 
-/** What a built-in command returns to the device that ran it. */
-interface CommandOutcome {
-  /** Markdown shown in the session for everyone. */
-  text: string;
-  ok?: boolean;
-  /** Ask the device to open this session. */
-  switch_to?: string;
-  /** Text for the device to put on its clipboard. */
-  copy?: string;
-  /** A file for the device to save. */
-  download?: { name: string; base64: string };
-}
+/** Runs pi's interactive mode without a terminal; see the file's header. */
+const MIRROR = fileURLToPath(new URL("../child/pi-child.mjs", import.meta.url));
+/** What it exits with when it doesn't know this pi version. */
+const MIRROR_UNSUPPORTED = 78;
+/** How long a device's interest in a session's interface lasts. */
+const WATCH_MS = 150_000;
 
 /** Where session events and host updates go: the relay link. */
 export interface Sink {
@@ -103,14 +103,14 @@ interface Live {
   unlocking?: Promise<void>;
   /** Recent events, resent after a reconnect if the relay missed them. */
   recent: Event[];
+  /** What pi asks and waits for, like a picker's title. */
+  waiting?: string;
+  /** The last `rc_watch` from a device, replayed when pi restarts. */
+  watch?: { command: PiRecord; until: number };
 }
 
 const RECENT_PER_SESSION = 2000;
 
-/** A project with its own `.pi` folder: settings pi only loads when trusted. */
-function hasPiSettings(dir: string): boolean {
-  return existsSync(join(dir, ".pi"));
-}
 const LOCK_PREFIX = "pi-rc session ";
 
 export class Supervisor {
@@ -130,6 +130,8 @@ export class Supervisor {
   private reaper: NodeJS.Timeout | undefined;
   private trust: TrustStore;
   private config: RootConfig;
+  private pi: PiInternals | undefined;
+  private mirror = false;
   /** Short activity log for the status screen. */
   readonly activity: string[] = [];
 
@@ -146,6 +148,8 @@ export class Supervisor {
   }
 
   async init(): Promise<void> {
+    this.pi = await loadPiInternals(this.opts.piPackageDir);
+    this.mirror = this.pi !== undefined;
     this.rescan();
     for (const rec of this.index.all()) {
       this.live.set(rec.id, { rec, state: "stopped", recent: [] });
@@ -250,6 +254,7 @@ export class Supervisor {
       modified: l.rec.modified,
       first_message: l.rec.firstMessage,
       head_seq: l.rec.seq,
+      waiting: l.waiting,
     };
   }
 
@@ -316,24 +321,38 @@ export class Supervisor {
     const args = l.rec.piSession ? ["--session", l.rec.piSession] : ["--session-id", l.rec.id];
     if (!l.rec.piSession && l.rec.forkFrom) args.unshift("--fork", l.rec.forkFrom);
     if (l.rec.name) args.push("--name", l.rec.name);
-    const m = model ?? this.opts.model;
+    // Only at first: pi keeps the model picked since then with the session.
+    const m = model ?? (l.rec.started ? undefined : this.opts.model);
     if (m) args.push("--model", m);
     const project = this.project(l.rec.projectId);
-    if (hasPiSettings(project.dir)) {
-      // RPC children can't show pi's trust prompt; the app asked instead.
+    // pi would ask before it draws anything; the app asked instead. `/trust`
+    // saves in pi's own list, which wins.
+    if (this.pi?.trusted(project.dir) === undefined) {
       args.push(this.trust.get(project.id) ? "--approve" : "--no-approve");
     }
     l.stopping = false;
+    const mirror = this.mirror;
     const child = new PiChild({
-      pi: this.opts.pi,
+      pi: mirror ? { cmd: process.execPath, args: [MIRROR, this.opts.piPackageDir!] } : this.opts.pi,
       cwd: l.rec.cwd,
-      args,
+      args: mirror ? args : ["--mode", "rpc", ...args],
+      env: {
+        ...process.env,
+        PI_RC_PROJECT_DIR: project.dir,
+        PI_RC_PROJECT_WORKTREES: l.rec.worktree ? dirname(l.rec.worktree.path) : "",
+        // A copy or an older session brings messages this log doesn't have.
+        PI_RC_HISTORY: l.rec.forkFrom || l.rec.seq === 0 ? "1" : "",
+      },
       onRecord: (rec) => this.onRecord(l, rec),
       onExit: (code, signal, stderr) => {
         if (l.child !== child) return;
         l.child = undefined;
         if (l.rec.worktree) l.unlocking = unlockWorktree(this.repoOf(l), l.rec.worktree.path);
-        if (l.stopping) {
+        l.waiting = undefined;
+        if (mirror && code === MIRROR_UNSUPPORTED) {
+          if (this.mirror) this.note(`this pi version's interface isn't supported, so pickers and widgets are off. ${stderr.trim()}`);
+          this.mirror = false;
+        } else if (l.stopping || code === 0) {
           this.setState(l, "stopped");
         } else {
           const why = `pi exited (${signal ?? code})${stderr ? ": " + stderr.trim().split("\n").slice(-3).join(" | ") : ""}`;
@@ -353,29 +372,77 @@ export class Supervisor {
   /** Start pi for a session and wait until it answers. */
   private async ensureRunning(l: Live, model?: string): Promise<PiChild> {
     const existing = l.child && !l.child.exited ? l.child : undefined;
-    const child = existing ?? this.spawn(l, model);
+    let child = existing ?? this.spawn(l, model);
     if (!existing) {
-      await child.request({ type: "get_state" }, 60_000);
+      const mirrored = this.mirror;
+      try {
+        await child.request({ type: "get_state" }, 60_000);
+      } catch (e) {
+        if (!mirrored || this.mirror) throw e;
+        await l.unlocking;
+        child = this.spawn(l, model);
+        await child.request({ type: "get_state" }, 60_000);
+      }
+      if (!l.rec.started) {
+        l.rec.started = true;
+        this.index.put(l.rec);
+      }
       if (l.rec.forkFrom) {
         // Forked from another session; maybe from one of its earlier messages.
         l.rec.forkFrom = undefined;
         if (l.rec.forkEntry) {
           const entryId = l.rec.forkEntry;
           l.rec.forkEntry = undefined;
+          const copy = (await child.request({ type: "get_state" })).data as { sessionFile?: string } | undefined;
           const r = await child.request({ type: "fork", entryId });
           if (r.success === false) throw new Error(String(r.error ?? "pi couldn't fork from that message"));
+          // Like pi: the message you forked from is back in the prompt.
+          const text = (r.data as { text?: string } | undefined)?.text;
+          if (text && this.mirror) await child.request({ type: "rc_editor", text });
           const state = await child.request({ type: "get_state" });
           const file = (state.data as { sessionFile?: string } | undefined)?.sessionFile;
-          if (file) l.rec.piSession = file;
+          if (file) {
+            l.rec.piSession = file;
+            // The whole copy was only a step on the way here.
+            if (copy?.sessionFile && copy.sessionFile !== file) rmSync(copy.sessionFile, { force: true });
+          }
         }
         this.index.put(l.rec);
       }
       this.setState(l, "idle");
+      if (this.mirror && l.watch && l.watch.until > Date.now()) child.write(l.watch.command);
     }
     return child;
   }
 
   private onRecord(l: Live, rec: PiRecord) {
+    switch (rec.type) {
+      // What's on screen now, for whoever is looking; not part of the log.
+      case "rc_ui":
+        this.sendUi(l, { ui: rec.ui });
+        return;
+      case "rc_clipboard":
+        this.sendUi(l, { clipboard: rec.text });
+        return;
+      case "rc_waiting":
+        l.waiting = typeof rec.waiting === "string" ? rec.waiting : undefined;
+        this.announce(l);
+        return;
+      case "rc_session":
+        if (typeof rec.sessionFile === "string") {
+          l.rec.piSession = rec.sessionFile;
+          this.index.put(l.rec);
+        }
+        return;
+      case "rc_request":
+        void this.onChildRequest(l, rec);
+        return;
+      case "session_info_changed":
+        l.rec.name = typeof rec.name === "string" && rec.name ? rec.name : undefined;
+        this.index.put(l.rec);
+        this.announce(l);
+        break;
+    }
     if (rec.type === "agent_start") this.setState(l, "running");
     if (
       !l.rec.firstMessage &&
@@ -393,6 +460,15 @@ export class Supervisor {
     }
     this.emit(l, rec);
     if (rec.type === "agent_settled") this.setState(l, "idle");
+  }
+
+  private sendUi(l: Live, update: Record<string, unknown>) {
+    this.sink?.hostUpdate({ kind: "ui", session_id: l.rec.id, update });
+  }
+
+  private announce(l: Live) {
+    this.sink?.hostUpdate({ kind: "session", session: this.summary(l) });
+    this.changed();
   }
 
   private repoOf(l: Live): string {
@@ -449,6 +525,8 @@ export class Supervisor {
         if (res.success === false) throw new Error(String(res.error ?? "pi refused the command"));
         return res.data ?? null;
       }
+      case "ui_command":
+        return this.uiCommand(this.session(req.session_id), req.command as PiRecord);
       case "ui_response": {
         const l = this.session(req.session_id);
         if (!l.child || l.child.exited) throw new Error("session is not running");
@@ -459,7 +537,7 @@ export class Supervisor {
         await this.stopSession(this.session(req.session_id));
         return this.summary(this.session(req.session_id));
       case "list_commands":
-        return this.listCommands(req.project_id, req.session_id);
+        return this.listCommands(req.project_id);
       case "list_pull_requests":
         return listPullRequests(this.project(req.project_id).dir);
       case "get_diff":
@@ -519,7 +597,7 @@ export class Supervisor {
     if (this.running >= this.capacity) {
       throw new Error(`at capacity: ${this.capacity} sessions are running`);
     }
-    if (hasPiSettings(project.dir)) {
+    if (this.needsTrust(project)) {
       if (req.trust !== undefined) this.trust.set(project.id, req.trust);
       else if (this.trust.get(project.id) === undefined) {
         throw new Error(
@@ -552,7 +630,7 @@ export class Supervisor {
         req.name ??
         (req.pull_request
           ? `pr ${req.pull_request}`
-          : req.prompt
+          : req.prompt && !/^[/!]/.test(req.prompt.trim())
             ? req.prompt.split(/\s+/).slice(0, 5).join(" ")
             : `session ${id.slice(0, 8)}`);
       const wt = await createWorktree({
@@ -588,6 +666,12 @@ export class Supervisor {
       throw e;
     }
     return this.summary(l);
+  }
+
+  /** The project has settings that pi only loads when trusted, and pi's own list doesn't say. */
+  private needsTrust(project: Project): boolean {
+    if (!this.pi) return existsSync(join(project.dir, ".pi"));
+    return this.pi.trusted(project.dir) === undefined && this.pi.needsTrust(project.dir);
   }
 
   private async stopSession(l: Live) {
@@ -654,7 +738,7 @@ export class Supervisor {
   private async reapIdle(idleMs: number) {
     const now = Date.now();
     for (const l of this.live.values()) {
-      if (l.child && !l.child.exited && l.state === "idle" && now - l.rec.modified > idleMs) {
+      if (l.child && !l.child.exited && l.state === "idle" && !l.waiting && now - l.rec.modified > idleMs) {
         await this.stopSession(l);
         this.note(`${this.label(l)} stopped after ${Math.round(idleMs / 60000)} idle minutes`);
       }
@@ -699,54 +783,58 @@ export class Supervisor {
     };
   }
 
-  // ---- slash commands and shell shortcuts ------------------------------
+  // ---- the prompt ------------------------------------------------------
 
-  private commandCache = new Map<string, { name: string; description?: string; source: string }[]>();
+  private commandCache = new Map<string, CommandInfo[]>();
 
-  /** Built-ins plus the session's own extension, prompt-template and skill commands. */
-  private async listCommands(projectId: string, sessionId?: string) {
-    const builtins = BUILTINS.map((b) => ({ ...b, source: "builtin" }));
-    let commands = this.commandCache.get(projectId);
-    const l = sessionId ? this.live.get(sessionId) : undefined;
-    // Only pi knows a project's extension, template and skill commands: ask the
-    // session's pi, starting it if this project's list isn't known yet.
-    if (l && ((l.child && !l.child.exited) || !commands)) {
-      const child = await this.ensureRunning(l);
-      const r = await child.request({ type: "get_commands" });
-      const list = ((r.data as { commands?: { name: string; description?: string; source: string }[] })?.commands ?? []).map(
-        (c) => ({ name: c.name, description: c.description, source: c.source }),
-      );
-      commands = list;
-      this.commandCache.set(projectId, list);
+  /** Commands of a project, for a prompt that has no session yet. */
+  private async listCommands(projectId: string): Promise<{ commands: CommandInfo[] }> {
+    const builtins = (this.pi?.commands ?? []).map((c) => ({ ...c, source: "builtin" }));
+    // Only pi knows a project's extension, template and skill commands.
+    const l = [...this.live.values()].find((l) => l.rec.projectId === projectId && l.child && !l.child.exited);
+    if (l) {
+      const list = (await this.rpc(l, { type: "get_commands" })).commands as CommandInfo[] | undefined;
+      this.commandCache.set(projectId, (list ?? []).map((c) => ({ name: c.name, description: c.description, source: c.source })));
     }
-    return { builtins, commands: commands ?? [] };
+    return { commands: [...builtins, ...(this.commandCache.get(projectId) ?? [])] };
   }
 
-  /**
-   * `/built-in` and `!shell` input, which pi's RPC mode doesn't handle itself.
-   * Returns undefined for everything else, which goes to pi as a prompt (pi
-   * runs extension commands, prompt templates and skills from there).
-   */
+  /** Input that pi's RPC `prompt` doesn't treat like its terminal prompt does. */
   private async routeInput(l: Live, text: string): Promise<Record<string, unknown> | undefined> {
     const t = text.trim();
     if (t.startsWith("!")) return this.runBash(l, t);
-    const slash = parseSlash(t);
-    if (!slash || !BUILTIN_NAMES.has(slash.name)) return undefined;
-    let out: CommandOutcome;
-    try {
-      out = await this.runBuiltin(l, slash.name, slash.args);
-    } catch (e) {
-      out = { text: `\`/${slash.name}\` failed: ${e instanceof Error ? e.message : String(e)}`, ok: false };
+    if (!t.startsWith("/")) return undefined;
+    const child = await this.ensureRunning(l);
+    if (!this.mirror) {
+      const name = /^\/([\w-]+)/.exec(t)?.[1];
+      if (this.pi?.commands.some((c) => c.name === name)) {
+        throw new Error(`/${name} needs pi's own interface, which Pi Desktop can't show for this pi version. Update pi and pi-rc on the host.`);
+      }
+      return undefined;
     }
-    this.emit(l, {
-      type: "rc_command",
-      input: t,
-      ok: out.ok !== false,
-      text: out.text,
-      ...(out.switch_to ? { switch_to: out.switch_to } : {}),
-    });
-    const { text: _text, ok: _ok, ...rest } = out;
-    return { disposition: "handled", ...rest };
+    if (t === "/export") return this.exportHtml(l);
+    try {
+      await child.request({ type: "rc_submit", text: t });
+    } catch (e) {
+      if (!child.exited || l.state === "crashed") throw e; // /quit ends pi
+    }
+    return { disposition: "handled" };
+  }
+
+  /** `/export`, plus a copy for the device that asked. */
+  private async exportHtml(l: Live): Promise<Record<string, unknown>> {
+    // Not into the worktree, where it would show up as a change.
+    const outputPath = join(stateDir(this.root), "exports", `${l.rec.id}-${Date.now()}.html`);
+    mkdirSync(dirname(outputPath), { recursive: true });
+    const r = await this.rpc(l, { type: "export_html", outputPath });
+    // pi answers relative to its working folder.
+    const path = isAbsolute(String(r.path)) ? String(r.path) : join(l.rec.cwd, String(r.path));
+    const small = statSync(path).size <= 10 * 1024 * 1024;
+    this.emit(l, { type: "rc_notice", level: "info", text: `Session exported to: ${path}` });
+    return {
+      disposition: "handled",
+      ...(small ? { download: { name: path.split("/").pop(), base64: readFileSync(path).toString("base64") } } : {}),
+    };
   }
 
   private async runBash(l: Live, t: string): Promise<Record<string, unknown> | undefined> {
@@ -774,217 +862,70 @@ export class Supervisor {
     return (r.data ?? {}) as Record<string, unknown>;
   }
 
-  private async runBuiltin(l: Live, name: string, args: string): Promise<CommandOutcome> {
-    const project = this.project(l.rec.projectId);
-    switch (name) {
-      case "model": {
-        const models = ((await this.rpc(l, { type: "get_available_models" })).models ?? []) as {
-          provider: string;
-          id: string;
-        }[];
-        const state = await this.rpc(l, { type: "get_state" });
-        const cur = state.model as { provider?: string; id?: string } | undefined;
-        const current = cur?.provider ? `${cur.provider}/${cur.id}` : "none";
-        if (!args) {
-          const list = models.slice(0, 60).map((m) => `- \`${m.provider}/${m.id}\``).join("\n");
-          return { text: `Model: \`${current}\`\n\nSwitch with \`/model provider/id\`:\n\n${list}${models.length > 60 ? `\n- … ${models.length - 60} more` : ""}` };
-        }
-        const want = args.toLowerCase();
-        const exact = models.filter((m) => `${m.provider}/${m.id}`.toLowerCase() === want || m.id.toLowerCase() === want);
-        const fuzzy = exact.length ? exact : models.filter((m) => `${m.provider}/${m.id}`.toLowerCase().includes(want));
-        if (fuzzy.length !== 1) {
-          const shown = fuzzy.slice(0, 15).map((m) => `- \`${m.provider}/${m.id}\``).join("\n");
-          return { ok: false, text: fuzzy.length ? `\`${args}\` matches ${fuzzy.length} models:\n\n${shown}` : `No model matches \`${args}\`.` };
-        }
-        const m = fuzzy[0]!;
-        await this.rpc(l, { type: "set_model", provider: m.provider, modelId: m.id });
-        return { text: `Model: \`${m.provider}/${m.id}\`` };
-      }
-      case "thinking": {
-        const levels = ((await this.rpc(l, { type: "get_available_thinking_levels" })).levels ?? []) as string[];
-        if (!args) {
-          const state = await this.rpc(l, { type: "get_state" });
-          return { text: `Thinking: \`${state.thinkingLevel ?? "default"}\`. Levels for this model: ${levels.map((x) => `\`${x}\``).join(", ")}` };
-        }
-        if (levels.length && !levels.includes(args)) {
-          return { ok: false, text: `This model's levels are ${levels.map((x) => `\`${x}\``).join(", ")}.` };
-        }
-        await this.rpc(l, { type: "set_thinking_level", level: args });
-        return { text: `Thinking: \`${args}\`` };
-      }
-      case "scoped-models": {
-        const models = ((await this.rpc(l, { type: "get_available_models" })).models ?? []) as { provider: string; id: string }[];
-        return {
-          text: `Pi Desktop switches models per session with \`/model\` or the model menu, so there's no cycling list to scope. ${models.length} models are available; \`/model\` lists them.`,
-        };
-      }
-      case "settings": {
-        const dir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-        let body = "{}";
-        try {
-          body = readFileSync(join(dir, "settings.json"), "utf8").trim();
-        } catch {
-          // no settings file yet
-        }
-        return {
-          text: `pi's settings on the host (\`${join(dir, "settings.json")}\`), read-only here. Model and thinking change per session with \`/model\` and \`/thinking\`.\n\n\`\`\`json\n${body}\n\`\`\``,
-        };
-      }
-      case "new": {
-        const s = await this.startSession({ op: "start_session", project_id: project.id, base: "default" });
-        return { text: `Started a new session${s.branch ? ` on \`${s.branch}\`` : ""}.`, switch_to: s.id };
-      }
-      case "resume": {
-        const list = (await this.listSessions(project.id)).filter((s) => s.id !== l.rec.id);
-        if (args) {
-          const found = list.filter((s) => s.id.startsWith(args) || s.name === args);
-          if (found.length !== 1) return { ok: false, text: found.length ? `\`${args}\` matches ${found.length} sessions.` : `No session \`${args}\`.` };
-          return { text: `Opening ${found[0]!.name ?? found[0]!.id.slice(0, 8)}.`, switch_to: found[0]!.id };
-        }
-        const lines = list
-          .slice(0, 30)
-          .map((s) => `- \`${s.id.slice(0, 8)}\` ${s.state} · ${(s.name ?? s.first_message ?? "untitled").replace(/\s+/g, " ").slice(0, 70)}`);
-        return { text: lines.length ? `Sessions in ${project.name} (\`/resume <id>\` opens one):\n\n${lines.join("\n")}` : `No other sessions in ${project.name}.` };
-      }
-      case "name": {
-        if (!args) return { text: l.rec.name ? `Name: ${l.rec.name}` : "This session has no name. Set one with `/name <name>`." };
-        await this.rpc(l, { type: "set_session_name", name: args });
-        l.rec.name = args;
-        this.index.put(l.rec);
-        this.sink?.hostUpdate({ kind: "session", session: this.summary(l) });
-        this.changed();
-        return { text: `Name: ${args}` };
-      }
-      case "session": {
-        const st = await this.rpc(l, { type: "get_session_stats" });
-        const state = await this.rpc(l, { type: "get_state" });
-        const tok = (st.tokens ?? {}) as Record<string, number>;
-        const ctx = st.contextUsage as { tokens?: number | null; contextWindow?: number; percent?: number | null } | undefined;
-        const m = state.model as { provider?: string; id?: string } | undefined;
-        return {
-          text: [
-            `| | |`,
-            `|---|---|`,
-            `| Session | \`${l.rec.id}\` |`,
-            `| Name | ${l.rec.name ?? "—"} |`,
-            `| Worktree | ${l.rec.worktree ? `\`${l.rec.worktree.branch}\` from \`${l.rec.worktree.base}\`` : "project folder"} |`,
-            `| Model | ${m?.provider ? `\`${m.provider}/${m.id}\`` : "—"} · thinking ${state.thinkingLevel ?? "—"} |`,
-            `| Messages | ${st.userMessages ?? 0} yours, ${st.assistantMessages ?? 0} replies, ${st.toolCalls ?? 0} tool calls |`,
-            `| Tokens | ${tok.total ?? 0} total (${tok.input ?? 0} in, ${tok.output ?? 0} out, ${tok.cacheRead ?? 0} cached) |`,
-            `| Cost | $${Number(st.cost ?? 0).toFixed(4)} |`,
-            `| Context | ${ctx?.tokens != null ? `${ctx.tokens} of ${ctx.contextWindow} (${Number(ctx.percent ?? 0).toFixed(1)}%)` : "—"} |`,
-            `| File | \`${st.sessionFile ?? "—"}\` |`,
-          ].join("\n"),
-        };
-      }
-      case "tree": {
-        const t = await this.rpc(l, { type: "get_tree" });
-        const lines: string[] = [];
-        const leaf = t.leafId as string | undefined;
-        type Node = { entry: { id: string; type: string; message?: { role?: string; content?: unknown } }; children: Node[]; label?: string };
-        const walk = (nodes: Node[], depth: number) => {
-          for (const n of nodes) {
-            if (lines.length > 300) return;
-            const e = n.entry;
-            let what = e.type;
-            if (e.type === "message" && e.message) {
-              const c = e.message.content;
-              const text = typeof c === "string" ? c : Array.isArray(c) ? c.map((p: { text?: string }) => p.text ?? "").join(" ") : "";
-              what = `${e.message.role}: ${text.replace(/\s+/g, " ").slice(0, 70)}`;
-            }
-            lines.push(`${"  ".repeat(depth)}${e.id === leaf ? "▶" : "·"} ${what}${n.label ? ` [${n.label}]` : ""}  \`${e.id.slice(0, 8)}\``);
-            walk(n.children, depth + 1);
-          }
-        };
-        walk((t.tree ?? []) as Node[], 0);
-        return { text: `Session tree (▶ is where you are). \`/fork\` starts a new session from an earlier message.\n\n\`\`\`\n${lines.join("\n")}\n\`\`\`` };
-      }
-      case "fork": {
-        const msgs = ((await this.rpc(l, { type: "get_fork_messages" })).messages ?? []) as { entryId: string; text: string }[];
-        if (!args) {
-          if (!msgs.length) return { ok: false, text: "There are no earlier messages to fork from yet." };
-          const lines = msgs.map((m, i) => `${i + 1}. ${m.text.replace(/\s+/g, " ").slice(0, 90)}`);
-          return { text: `Fork from which message? Send \`/fork <number>\`:\n\n${lines.join("\n")}` };
-        }
-        const n = Number(args);
-        const pick = Number.isInteger(n) && n >= 1 ? msgs[n - 1] : msgs.find((m) => m.entryId.startsWith(args));
-        if (!pick) return { ok: false, text: `No message ${args}. \`/fork\` lists them.` };
-        const file = await this.sessionFile(l);
-        const s = await this.deriveSession(project, { from: l, forkFrom: file, forkEntry: pick.entryId });
-        return {
-          text: `Forked from “${pick.text.replace(/\s+/g, " ").slice(0, 60)}” into a new session${s.branch ? ` on \`${s.branch}\`` : ""}, with a copy of this worktree's files.`,
-          switch_to: s.id,
-        };
-      }
-      case "clone": {
-        const file = await this.sessionFile(l);
-        const s = await this.deriveSession(project, { from: l, forkFrom: file });
-        return { text: `Cloned into a new session${s.branch ? ` on \`${s.branch}\`` : ""}, with a copy of this worktree's files.`, switch_to: s.id };
-      }
-      case "import": {
-        if (!args) return { ok: false, text: "Give the path of a `.jsonl` session file on the host: `/import <path>`." };
-        if (!existsSync(args)) return { ok: false, text: `No file \`${args}\` on the host.` };
-        const s = await this.deriveSession(project, { forkFrom: args });
-        return { text: `Imported \`${args}\` as a new session${s.branch ? ` on \`${s.branch}\`` : ""}.`, switch_to: s.id };
-      }
-      case "compact": {
-        await this.rpc(l, { type: "compact", ...(args ? { customInstructions: args } : {}) }, 30 * 60_000);
-        return { text: "Compacted the context." };
-      }
-      case "copy": {
-        const text = (await this.rpc(l, { type: "get_last_assistant_text" })).text as string | null;
-        if (!text) return { ok: false, text: "There's no reply to copy yet." };
-        return { text: "Copied the last reply.", copy: text };
-      }
-      case "export": {
-        // Not into the worktree, where it would show up as a change.
-        const outputPath = args || join(stateDir(this.root), "exports", `${l.rec.id}-${Date.now()}.html`);
-        mkdirSync(dirname(outputPath), { recursive: true });
-        const r = await this.rpc(l, { type: "export_html", outputPath });
-        // pi answers relative to its working folder.
-        const path = isAbsolute(String(r.path)) ? String(r.path) : join(l.rec.cwd, String(r.path));
-        const size = statSync(path).size;
-        const name = path.split("/").pop() ?? "session.html";
-        return {
-          text: `Exported to \`${path}\` on the host${size <= 10 * 1024 * 1024 ? ", and sent a copy to this device" : ""}.`,
-          ...(size <= 10 * 1024 * 1024 ? { download: { name, base64: readFileSync(path).toString("base64") } } : {}),
-        };
-      }
-      case "trust": {
-        if (!hasPiSettings(project.dir)) return { text: `${project.name} has no \`.pi\` folder, so there is nothing to trust.` };
-        if (!args) {
-          const t = this.trust.get(project.id);
-          return { text: `${project.name}'s \`.pi\` settings ${t === undefined ? "haven't been decided yet" : t ? "load" : "are ignored"}. Change with \`/trust yes\` or \`/trust no\`.` };
-        }
-        const yes = /^(y|yes|true|on|trust)$/i.test(args);
-        const no = /^(n|no|false|off|ignore)$/i.test(args);
-        if (!yes && !no) return { ok: false, text: "Use `/trust yes` or `/trust no`." };
-        this.trust.set(project.id, yes);
-        await this.restart(l);
-        return { text: `${project.name}'s \`.pi\` settings ${yes ? "now load" : "are now ignored"}; pi restarted.` };
-      }
-      case "reload": {
-        await this.restart(l);
-        return { text: "Restarted pi: extensions, skills, prompt templates, themes and context files are reloaded." };
-      }
-      case "hotkeys":
-        return { text: HOTKEYS };
-      case "changelog": {
-        const dir = this.opts.piPackageDir;
-        let text = "pi's changelog isn't available on this host.";
-        if (dir && existsSync(join(dir, "CHANGELOG.md"))) {
-          const all = readFileSync(join(dir, "CHANGELOG.md"), "utf8");
-          const heads = [...all.matchAll(/^## /gm)].map((m) => m.index ?? 0);
-          text = all.slice(heads[0] ?? 0, heads[3] ?? Math.min(all.length, 6000)).trim().slice(0, 6000);
-        }
-        return { text };
-      }
-      case "quit":
-        await this.stopSession(l);
-        return { text: "Stopped this session's pi process. It starts again when you send a message." };
-      default:
-        return { ok: false, text: hostOnly(name, l.rec.cwd) };
+  // ---- pi's interface ---------------------------------------------------
+
+  /** Keys, clicks, completions: straight to the session's interactive mode. */
+  private async uiCommand(l: Live, command: PiRecord): Promise<unknown> {
+    if (typeof command.type !== "string" || !command.type.startsWith("rc_")) throw new Error("not an interface command");
+    if (!this.mirror) return null;
+    if (command.type === "rc_watch") {
+      const { renew, ...full } = command;
+      const running = l.child && !l.child.exited && l.state !== "starting";
+      l.watch = {
+        command: renew && l.watch ? l.watch.command : full,
+        until: Date.now() + (command.on === false ? 0 : WATCH_MS),
+      };
+      // Looking at a session doesn't start it.
+      return running ? this.rpc(l, command) : null;
     }
+    // Neither does typing.
+    if (command.type === "rc_editor" && (!l.child || l.child.exited)) return null;
+    return this.rpc(l, command);
+  }
+
+  /** Session commands a person ran in pi: here each session gets its own worktree. */
+  private async onChildRequest(l: Live, req: PiRecord) {
+    const project = this.project(l.rec.projectId);
+    const path = typeof req.path === "string" ? resolve(l.rec.cwd, req.path) : "";
+    try {
+      let s: SessionSummary;
+      switch (req.action) {
+        case "new":
+          s = await this.startSession({ op: "start_session", project_id: project.id, base: "default" });
+          break;
+        case "fork":
+          s = await this.deriveSession(project, { from: l, forkFrom: await this.sessionFile(l), forkEntry: String(req.entryId) });
+          break;
+        case "clone":
+          s = await this.deriveSession(project, { from: l, forkFrom: await this.sessionFile(l) });
+          break;
+        case "import":
+          if (!existsSync(path)) throw new Error(`no file ${path} on the host`);
+          s = await this.deriveSession(project, { forkFrom: path });
+          break;
+        case "resume":
+          s = await this.openSessionFile(project, path);
+          break;
+        default:
+          throw new Error(`unknown request ${req.action}`);
+      }
+      this.sendUi(l, { switch_to: s.id });
+    } catch (e) {
+      this.emit(l, { type: "rc_notice", level: "error", text: `/${req.action} failed: ${e instanceof Error ? e.message : String(e)}` });
+    }
+  }
+
+  /** The session pi keeps in `file`: one of ours, or a copy of it in a new worktree. */
+  private async openSessionFile(project: Project, file: string): Promise<SessionSummary> {
+    const header = JSON.parse(readFileSync(file, "utf8").split("\n", 1)[0]!) as { id?: string; cwd?: string };
+    const home = this.projectList.find((p) => p.dir === header.cwd);
+    if (home) await this.listSessions(home.id); // adopts sessions pi has for the folder
+    const l =
+      [...this.live.values()].find((l) => l.rec.piSession === file) ??
+      [...this.live.values()].find((l) => l.rec.id === header.id && !l.rec.piSession);
+    if (!l) return this.deriveSession(home ?? project, { forkFrom: file });
+    await this.ensureRunning(l);
+    return this.summary(l);
   }
 
   /** The file pi keeps this session in. */
@@ -993,12 +934,6 @@ export class Supervisor {
     const file = state.sessionFile as string | undefined;
     if (!file) throw new Error("pi didn't say where this session is stored");
     return file;
-  }
-
-  /** Stop and start pi again, so it loads everything afresh. */
-  private async restart(l: Live) {
-    await this.stopSession(l);
-    await this.ensureRunning(l);
   }
 
   /**
@@ -1067,7 +1002,7 @@ export class Supervisor {
     this.live.set(id, l);
     await this.ensureRunning(l);
     this.note(`${this.label(l)} started from ${opts.forkEntry ? "a fork" : src ? "a clone" : "an import"}`);
-    this.sink?.hostUpdate({ kind: "session", session: this.summary(l) });
+    this.announce(l);
     return this.summary(l);
   }
 

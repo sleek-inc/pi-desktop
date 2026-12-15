@@ -74,21 +74,33 @@ starts a new one in its own worktree. Enter sends; while pi works, Send queues
 a follow-up and Steer interrupts with new guidance; Stop aborts the run. Linux
 builds need the usual GPUI libraries (xkbcommon, wayland, vulkan, fontconfig).
 
-**Slash commands.** Typing `/` in the composer lists every command the
-session has: your extensions, prompt templates and `/skill:` commands (pi
-runs those itself) and pi's built-ins, which pi's RPC mode doesn't handle, so
-the host runs them: `/model`, `/thinking`, `/name`, `/session`, `/tree`,
-`/compact`, `/copy` (to your clipboard), `/export` (a copy is saved to your
-Downloads), `/trust`, `/reload` (restarts pi), `/changelog`, `/hotkeys`,
-`/quit`, `/settings` (read-only). `/new`, `/resume`, `/fork`, `/clone` and
-`/import` work the Pi Desktop way: each new session gets its own worktree, and
-a fork or clone starts with a copy of the source's files. `!command` runs a
-shell command in the session's worktree and `!!command` keeps its output out
-of the context, as in pi. `/share`, `/bug`, `/login` and `/logout` change or
-upload things on the host and need pi's terminal there, so they explain how
-instead. Extensions' own commands such as `/mcp` run as pi defines them, and
-their dialogs appear as cards in the transcript. `pdctl send <session>
-"/command"` does the same from a terminal.
+**pi's own interface.** Each session runs pi's real interactive mode on the
+host, without a terminal, and the app shows what pi and its extensions draw
+around the prompt. So commands work as they do in pi: `/model`, `/thinking`,
+`/settings`, `/tree`, `/resume`, `/login` and the rest open pi's own pickers,
+and an extension's questions, custom screens, overlays, widgets above and
+below the prompt, status, footer, header and prompt editor appear where pi
+puts them, in the app's colors. Use the keyboard as in a terminal, or click.
+A session that waits for an answer says so in the list, with a desktop
+notification if you're looking elsewhere.
+
+Completions are pi's too: `/` commands and their arguments, `@` files, Tab for
+paths, and any an extension adds. pi's shortcuts work from the prompt (Ctrl+L
+for models, Shift+Tab for thinking, extensions' own). `!command` runs a shell
+command in the session's worktree and `!!command` keeps its output out of the
+context.
+
+A few things differ because sessions live in worktrees: `/new`, `/fork`,
+`/clone`, `/import` and `/resume` open a session in its own worktree instead
+of replacing the current one, and a fork or clone starts with a copy of the
+source's files. `/trust` is about the project, not the worktree. `/export`
+also saves a copy to your Downloads, `/copy` fills your own clipboard, and
+`/quit` stops pi until your next message. `pdctl send <session> "/command"`
+runs commands from a terminal; pickers need the app.
+
+This follows pi closely (built and tested against pi 1.10). If a newer pi
+changes too much, the host says so and runs sessions in pi's RPC mode, which
+has no pickers or widgets, until `pi-rc` is updated.
 
 **Finishing work.** The Changes button (or `pdctl diff` / `pdctl finish`)
 shows the session's branch against its base, including uncommitted and new
@@ -97,10 +109,8 @@ checkout of the base branch (it must be on that branch and clean; nothing is
 pushed), *Commit and push* the branch with a link to open a pull request on
 GitHub, or *Discard* the worktree and branch.
 
-**Other parity bits.** Model and thinking pickers for running sessions;
-extension questions (`select`, `confirm`, `input`) answered from the app;
-edit tool cards show their patch; a desktop notification when a session in
-the background finishes. A project with its own `.pi` folder asks once
+**Other parity bits.** Edit tool cards show their patch; a desktop
+notification when a session in the background finishes. A project with its own `.pi` folder asks once
 whether to load those settings, and the answer is remembered.
 
 **Host config.** An optional `<root>/.pi-rc.json` sets a setup command per

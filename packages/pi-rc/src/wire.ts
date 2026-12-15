@@ -5,6 +5,7 @@ export type { AppRequest } from "./protocol/AppRequest.ts";
 export type { AppResult } from "./protocol/AppResult.ts";
 export type { BaseChoice } from "./protocol/BaseChoice.ts";
 export type { CloseAction } from "./protocol/CloseAction.ts";
+export type { CommandInfo } from "./protocol/CommandInfo.ts";
 export type { Event } from "./protocol/Event.ts";
 export type { EventKind } from "./protocol/EventKind.ts";
 export type { Frame } from "./protocol/Frame.ts";

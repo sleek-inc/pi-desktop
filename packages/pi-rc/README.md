@@ -2,8 +2,8 @@
 
 `pi --rc` turns a folder of codebases into a headless project server for
 [Pi Desktop](https://github.com/sleek-inc/pi-desktop). Every subfolder is a
-project; every session runs as its own `pi --mode rpc` process in its own git
-worktree; everything you and pi exchange is sealed end to end before it
+project; every session runs as its own pi process in its own git worktree, with pi's
+pickers and your extensions' interface shown in the app; everything you and pi exchange is sealed end to end before it
 reaches the relay.
 
 ```sh
