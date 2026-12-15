@@ -42,4 +42,4 @@ jobs:
             exit 0
           fi
           # Type-checks, tests and builds first (prepublishOnly).
-          npm publish --provenance --access public --loglevel verbose
+          npm publish --provenance --access public
