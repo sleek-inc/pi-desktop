@@ -178,9 +178,15 @@ session in a worktree at the PR's head, diffed against its merge base.
 
 Tagging `v*` runs `.github/workflows/release.yml`: installers for Linux
 (.deb, AppImage), macOS (.app, .dmg) and Windows (NSIS), `pdctl` and
-`pi-relay` binaries, the relay image on GHCR, and `@sleek-inc/pi-rc` on npm.
-Signing and notarization run when the Apple and Windows certificate secrets
-are set; npm publishing needs `NPM_TOKEN`. Locally:
+`pi-relay` binaries, and the relay image on GHCR. Signing and notarization run
+when the Apple and Windows certificate secrets are set.
+
+The same tag runs `.github/workflows/npm.yml`, which publishes
+`@sleek-inc/pi-rc`; run it by hand on `main` to publish the version in
+`packages/pi-rc/package.json` without a full release. It uses npm trusted
+publishing once that is configured, and the `NPM_TOKEN` secret until then.
+
+To build an installer locally:
 
 ```sh
 cargo install cargo-packager --locked

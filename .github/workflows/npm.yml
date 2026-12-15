@@ -1,0 +1,48 @@
+name: Publish to npm
+
+# Publishes @sleek-inc/pi-rc from CI:
+#   - a tag like v0.2.0 publishes that version, next to the Release workflow
+#   - "Run workflow" on main publishes the version in packages/pi-rc/package.json
+# A version that is already on npm is skipped.
+#
+# npm signs in with trusted publishing (OIDC) when npmjs.com has this file
+# registered as the package's trusted publisher, and falls back to the
+# NPM_TOKEN secret. The token is only needed for the very first version,
+# because npm can't register a publisher for a package that doesn't exist yet.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency: npm-publish
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      - name: Publish @sleek-inc/pi-rc
+        working-directory: packages/pi-rc
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            npm version --no-git-tag-version --allow-same-version "${GITHUB_REF_NAME#v}"
+          fi
+          version=$(node -p 'require("./package.json").version')
+          if [ "$(npm view "@sleek-inc/pi-rc@$version" version 2>/dev/null)" = "$version" ]; then
+            echo "::notice::@sleek-inc/pi-rc@$version is already on npm"
+            exit 0
+          fi
+          # Type-checks, tests and builds first (prepublishOnly).
+          npm publish --provenance --access public
