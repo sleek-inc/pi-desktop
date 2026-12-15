@@ -4,6 +4,7 @@
 use crate::surface::{self, Line};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockKind {
@@ -18,9 +19,45 @@ pub enum ToolStatus {
     Failed,
 }
 
+/// Another session of the project that an item is about.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ThreadLink {
+    /// Unknown until the host has made or found it.
+    pub id: Option<String>,
+    pub title: String,
+    /// What was sent to it.
+    pub text: String,
+}
+
+/// Why a message came from another session (`kind` in packages/pi-rc/src/threads.ts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayKind {
+    /// The coordinator's task for a new thread.
+    Task,
+    Message,
+    /// A thread finished what the coordinator asked for.
+    Report,
+    Failed,
+}
+
+/// What the app shows as one row: an item, or a stretch of tool calls and
+/// thoughts between two replies, folded into one line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    Item(usize),
+    Work(Range<usize>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     User {
+        text: String,
+    },
+    /// A message from the project's coordinator, or to it from a thread.
+    Relay {
+        kind: RelayKind,
+        /// The thread that wrote it; the coordinator if absent.
+        from: Option<ThreadLink>,
         text: String,
     },
     Assistant {
@@ -32,7 +69,12 @@ pub enum Item {
     Tool {
         call_id: String,
         name: String,
+        /// The call in one line.
         args: String,
+        /// The whole command or arguments.
+        input: String,
+        /// For the tools that start and message threads.
+        thread: Option<ThreadLink>,
         status: ToolStatus,
         output: String,
         /// Unified patch from an edit or write, when the tool reported one.
@@ -77,7 +119,9 @@ impl Item {
                 .map(|(_, t)| t.as_str())
                 .collect::<Vec<_>>()
                 .join("\n\n"),
-            Item::User { text } | Item::Notice { text, .. } => text.clone(),
+            Item::User { text } | Item::Notice { text, .. } | Item::Relay { text, .. } => {
+                text.clone()
+            }
             Item::Tool { output, .. } => output.clone(),
             Item::Prompt { title, .. } => title.clone(),
             Item::Output { lines } => lines
@@ -99,6 +143,20 @@ impl Item {
             _ => String::new(),
         }
     }
+
+    fn says(&self, kind: BlockKind) -> bool {
+        matches!(self, Item::Assistant { blocks, .. }
+            if blocks.iter().any(|(k, t)| *k == kind && !t.trim().is_empty()))
+    }
+
+    /// Goes on: a tool runs, or the model hasn't said anything yet.
+    fn is_live(&self) -> bool {
+        match self {
+            Item::Tool { status, .. } => *status == ToolStatus::Running,
+            Item::Assistant { done, .. } => !done && !self.says(BlockKind::Text),
+            _ => false,
+        }
+    }
 }
 
 /// What a record did to the item list.
@@ -112,7 +170,9 @@ pub enum Change {
 }
 
 /// Most tool output kept per item, from the end.
-const OUTPUT_TAIL: usize = 4000;
+const OUTPUT_TAIL: usize = 16_000;
+/// Most of a command or its arguments kept per item.
+const INPUT_HEAD: usize = 8_000;
 
 #[derive(Debug, Default)]
 pub struct Transcript {
@@ -147,6 +207,139 @@ fn tail(s: String) -> String {
         start += 1;
     }
     format!("…{}", &s[start..])
+}
+
+fn head(s: &str) -> String {
+    match s.char_indices().nth(INPUT_HEAD) {
+        Some((at, _)) => format!("{}…", &s[..at]),
+        None => s.to_string(),
+    }
+}
+
+/// A tool call's arguments in full: the command, or every argument on its own line.
+fn full_args(args: &Value) -> String {
+    let Some(m) = args.as_object() else {
+        return String::new();
+    };
+    if let Some(c) = m.get("command").and_then(Value::as_str) {
+        return head(c);
+    }
+    let lines: Vec<String> = m
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| match v.as_str() {
+            Some(s) if s.contains('\n') => format!("{k}:\n{s}"),
+            Some(s) => format!("{k}: {s}"),
+            None => format!("{k}: {v}"),
+        })
+        .collect();
+    head(&lines.join("\n"))
+}
+
+/// What the tools of packages/pi-rc/child/threads.ts are about.
+fn thread_call(name: &str, args: &Value) -> Option<ThreadLink> {
+    let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
+    match name {
+        "spawn_thread" => Some(ThreadLink {
+            id: None,
+            title: s("title"),
+            text: s("prompt"),
+        }),
+        "message_thread" => Some(ThreadLink {
+            id: None,
+            title: s("thread"),
+            text: s("message"),
+        }),
+        "message_coordinator" => Some(ThreadLink {
+            id: None,
+            title: "the coordinator".into(),
+            text: s("message"),
+        }),
+        _ => None,
+    }
+}
+
+/// Changed lines in a unified patch.
+pub fn patch_counts(patch: &str) -> (usize, usize) {
+    let count = |sign: char, header: &str| {
+        patch
+            .lines()
+            .filter(|l| l.starts_with(sign) && !l.starts_with(header))
+            .count()
+    };
+    (count('+', "+++"), count('-', "---"))
+}
+
+fn base_name(path: &str) -> &str {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+}
+
+/// What a stretch of work amounts to: "Ran 3 commands, read README.md".
+pub fn describe(items: &[Item]) -> String {
+    #[derive(PartialEq, Eq, Clone, Copy)]
+    enum Did {
+        Ran,
+        Read,
+        Edited,
+        Searched,
+        Used,
+    }
+    let mut did: Vec<(Did, Vec<&str>)> = vec![];
+    let (mut failed, mut thought) = (0, false);
+    for item in items {
+        let Item::Tool {
+            name, args, status, ..
+        } = item
+        else {
+            thought |= item.says(BlockKind::Thinking);
+            continue;
+        };
+        failed += usize::from(*status == ToolStatus::Failed);
+        let (what, on) = match name.as_str() {
+            "bash" => (Did::Ran, args.as_str()),
+            "read" => (Did::Read, base_name(args)),
+            "edit" | "write" => (Did::Edited, base_name(args)),
+            "grep" | "find" | "ls" | "glob" => (Did::Searched, args.as_str()),
+            other => (Did::Used, other),
+        };
+        match did.iter_mut().find(|(d, _)| *d == what) {
+            Some((_, list)) => {
+                if what == Did::Ran || what == Did::Searched || !list.contains(&on) {
+                    list.push(on);
+                }
+            }
+            None => did.push((what, vec![on])),
+        }
+    }
+    let parts: Vec<String> = did
+        .iter()
+        .map(|(what, on)| match (what, on.len()) {
+            (Did::Ran, 1) => "ran a command".into(),
+            (Did::Ran, n) => format!("ran {n} commands"),
+            (Did::Read, 1) => format!("read {}", on[0]),
+            (Did::Read, n) => format!("read {n} files"),
+            (Did::Edited, 1) => format!("edited {}", on[0]),
+            (Did::Edited, n) => format!("edited {n} files"),
+            (Did::Searched, _) => "searched files".into(),
+            (Did::Used, _) => format!("used {}", on.join(", ")),
+        })
+        .collect();
+    let mut text = if parts.is_empty() && thought {
+        "thought".to_string()
+    } else {
+        parts.join(", ")
+    };
+    if failed > 0 {
+        text.push_str(&format!(" ({failed} failed)"));
+    }
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+        .unwrap_or_default()
 }
 
 /// One line describing a tool call's arguments.
@@ -188,6 +381,44 @@ fn clip(s: &str) -> String {
 }
 
 impl Transcript {
+    /// The rows to show: replies, messages and questions on their own, and what
+    /// happened between them folded into [`Row::Work`].
+    pub fn rows(&self) -> Vec<Row> {
+        let mut rows: Vec<Row> = vec![];
+        let mut open = false;
+        for (i, item) in self.items.iter().enumerate() {
+            let (work, own) = match item {
+                Item::Assistant { error, .. } => (
+                    item.says(BlockKind::Thinking) || item.is_live(),
+                    item.says(BlockKind::Text) || error.is_some(),
+                ),
+                // Threads, and commands the user ran, are worth a row.
+                Item::Tool { thread, name, .. } => {
+                    let own = thread.is_some() || name.starts_with('!');
+                    (!own, own)
+                }
+                _ => (false, true),
+            };
+            if work {
+                match rows.last_mut() {
+                    Some(Row::Work(r)) if open => r.end = i + 1,
+                    _ => rows.push(Row::Work(i..i + 1)),
+                }
+                open = true;
+            }
+            if own {
+                rows.push(Row::Item(i));
+                open = false;
+            }
+        }
+        rows
+    }
+
+    /// Whether any of a stretch of work still goes on.
+    pub fn is_live(&self, range: &Range<usize>) -> bool {
+        self.running && self.items[range.clone()].iter().any(Item::is_live)
+    }
+
     pub fn apply(&mut self, seq: u64, record: &Value) -> Change {
         if seq != 0 && seq <= self.last_seq {
             return Change::None;
@@ -218,6 +449,8 @@ impl Transcript {
                     Some("user") => self.push(Item::User {
                         text: content_text(&msg["content"]),
                     }),
+                    // Extensions' own messages arrive as pi draws them.
+                    Some("custom") if msg["customType"] == "pi-desktop" => self.relay(msg),
                     Some("assistant") => {
                         self.assistant = Some(self.items.len());
                         self.push(Item::Assistant {
@@ -281,6 +514,8 @@ impl Transcript {
                     call_id,
                     name: record["toolName"].as_str().unwrap_or("tool").to_string(),
                     args: summarize_args(&record["args"]),
+                    input: full_args(&record["args"]),
+                    thread: thread_call(record["toolName"].as_str().unwrap_or(""), &record["args"]),
                     status: ToolStatus::Running,
                     output: String::new(),
                     patch: None,
@@ -295,6 +530,7 @@ impl Transcript {
                     status,
                     output,
                     patch,
+                    thread,
                     ..
                 }) = self.items.get_mut(i)
                 else {
@@ -308,6 +544,13 @@ impl Transcript {
                         .as_str()
                         .filter(|p| !p.is_empty())
                         .map(str::to_string);
+                    let made = &record["result"]["details"]["thread"];
+                    if let (Some(t), Some(id)) = (thread, made["id"].as_str()) {
+                        t.id = Some(id.to_string());
+                        if let Some(title) = made["title"].as_str() {
+                            t.title = title.to_string();
+                        }
+                    }
                     *status = if record["isError"].as_bool() == Some(true) {
                         ToolStatus::Failed
                     } else {
@@ -355,6 +598,8 @@ impl Transcript {
                         call_id: format!("rc-bash-{seq}"),
                         name: if exclude { "!!".into() } else { "!".into() },
                         args: clip(record["command"].as_str().unwrap_or("")),
+                        input: head(record["command"].as_str().unwrap_or("")),
+                        thread: None,
                         status: ToolStatus::Running,
                         output: String::new(),
                         patch: None,
@@ -401,6 +646,8 @@ impl Transcript {
                         call_id: "rc-setup".into(),
                         name: "setup".into(),
                         args: clip(record["command"].as_str().unwrap_or("")),
+                        input: head(record["command"].as_str().unwrap_or("")),
+                        thread: None,
                         status: ToolStatus::Running,
                         output: String::new(),
                         patch: None,
@@ -541,6 +788,9 @@ impl Transcript {
                         format!("{what}: {}", m["text"].as_str().unwrap_or("")),
                     );
                 }
+                "custom" if m["customType"] == "pi-desktop" => {
+                    self.relay(m);
+                }
                 "custom" => {
                     let text = content_text(&m["content"]);
                     if !text.is_empty() {
@@ -550,6 +800,28 @@ impl Transcript {
                 _ => {}
             }
         }
+    }
+
+    /// A message between the coordinator and a thread.
+    fn relay(&mut self, msg: &Value) -> Change {
+        let d = &msg["details"];
+        let Some(text) = d["text"].as_str() else {
+            return Change::None; // notes for the model only
+        };
+        self.push(Item::Relay {
+            kind: match d["kind"].as_str() {
+                Some("task") => RelayKind::Task,
+                Some("report") => RelayKind::Report,
+                Some("failed") => RelayKind::Failed,
+                _ => RelayKind::Message,
+            },
+            from: d["from"]["id"].as_str().map(|id| ThreadLink {
+                id: Some(id.to_string()),
+                title: d["from"]["title"].as_str().unwrap_or("A thread").into(),
+                text: String::new(),
+            }),
+            text: text.to_string(),
+        })
     }
 
     fn note(&mut self, level: Level, text: impl Into<String>) -> Change {
@@ -748,6 +1020,132 @@ mod tests {
             matches!(&t.items[3], Item::Tool { output, status: ToolStatus::Done, .. } if output == "a")
         );
         assert!(matches!(&t.items[4], Item::Tool { output, .. } if output == "/x\n"));
+    }
+
+    fn tool(id: &str, name: &str, args: Value) -> [Value; 2] {
+        [
+            json!({"type": "tool_execution_start", "toolCallId": id, "toolName": name, "args": args}),
+            json!({"type": "tool_execution_end", "toolCallId": id, "toolName": name, "isError": false,
+                   "result": {"content": [{"type": "text", "text": "out"}]}}),
+        ]
+    }
+
+    #[test]
+    fn folds_work_between_replies() {
+        let mut t = Transcript::default();
+        let mut seq = 0;
+        let mut apply = |t: &mut Transcript, r: Value| {
+            seq += 1;
+            t.apply(seq, &r);
+        };
+        let assistant = |parts: Value| {
+            [
+                json!({"type": "message_start", "message": {"role": "assistant"}}),
+                json!({"type": "message_end", "message": {"role": "assistant", "content": parts}}),
+            ]
+        };
+        apply(&mut t, json!({"type": "agent_start"}));
+        apply(
+            &mut t,
+            json!({"type": "message_start", "message": {"role": "user", "content": "go"}}),
+        );
+        for r in assistant(json!([{"type": "thinking", "thinking": "look"}])) {
+            apply(&mut t, r);
+        }
+        for r in tool("a", "bash", json!({"command": "ls"})) {
+            apply(&mut t, r);
+        }
+        for r in tool("b", "read", json!({"path": "docs/README.md"})) {
+            apply(&mut t, r);
+        }
+        // A thought before a reply belongs to the work, the reply doesn't.
+        for r in assistant(
+            json!([{"type": "thinking", "thinking": "ok"}, {"type": "text", "text": "Found it."}]),
+        ) {
+            apply(&mut t, r);
+        }
+        assert_eq!(t.rows(), [Row::Item(0), Row::Work(1..5), Row::Item(4)]);
+        assert_eq!(describe(&t.items[1..5]), "Ran a command, read README.md");
+
+        for r in tool(
+            "c",
+            "spawn_thread",
+            json!({"title": "Fix it", "prompt": "Fix the bug"}),
+        ) {
+            apply(&mut t, r);
+        }
+        for r in tool("d", "bash", json!({"command": "pwd"})) {
+            apply(&mut t, r);
+        }
+        assert_eq!(t.rows()[3..], [Row::Item(5), Row::Work(6..7)]);
+        // The reply that starts now is work until it says something.
+        assert!(!t.is_live(&(6..7)));
+        apply(
+            &mut t,
+            json!({"type": "message_start", "message": {"role": "assistant"}}),
+        );
+        assert_eq!(t.rows()[4..], [Row::Work(6..8)]);
+        assert!(t.is_live(&(6..8)));
+        apply(
+            &mut t,
+            json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Hi"}}),
+        );
+        assert_eq!(t.rows()[4..], [Row::Work(6..7), Row::Item(7)]);
+    }
+
+    #[test]
+    fn threads_and_their_messages() {
+        let mut t = Transcript::default();
+        t.apply(
+            1,
+            &json!({"type": "tool_execution_start", "toolCallId": "c", "toolName": "spawn_thread",
+                    "args": {"title": "Fix it", "prompt": "Fix the bug"}}),
+        );
+        t.apply(
+            2,
+            &json!({"type": "tool_execution_end", "toolCallId": "c", "isError": false,
+                    "result": {"content": [], "details": {"thread": {"id": "t1", "title": "Fix it"}}}}),
+        );
+        assert!(
+            matches!(&t.items[0], Item::Tool { thread: Some(l), .. } if l.id.as_deref() == Some("t1") && l.text == "Fix the bug")
+        );
+        t.apply(3, &json!({"type": "message_start", "message": {"role": "custom", "customType": "pi-desktop",
+            "content": "<thread_message>", "details": {"kind": "report", "from": {"id": "t1", "title": "Fix it"}, "text": "Fixed."}}}));
+        assert!(
+            matches!(&t.items[1], Item::Relay { kind: RelayKind::Report, from: Some(l), text } if l.title == "Fix it" && text == "Fixed.")
+        );
+        t.apply(4, &json!({"type": "message_start", "message": {"role": "custom", "customType": "pi-desktop",
+            "content": "notes", "details": {"kind": "notes"}}}));
+        t.apply(5, &json!({"type": "message_start", "message": {"role": "custom", "customType": "else", "content": "x"}}));
+        assert_eq!(t.items.len(), 2);
+    }
+
+    #[test]
+    fn describes_work() {
+        let mut t = Transcript::default();
+        let mut seq = 0;
+        for (i, (name, args)) in [
+            ("bash", json!({"command": "ls"})),
+            ("bash", json!({"command": "ls"})),
+            ("edit", json!({"path": "src/a.rs"})),
+            ("edit", json!({"path": "src/a.rs"})),
+            ("read", json!({"path": "b"})),
+            ("read", json!({"path": "c"})),
+            ("web_search", json!({"query": "x"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for r in tool(&i.to_string(), name, args) {
+                seq += 1;
+                t.apply(seq, &r);
+            }
+        }
+        assert_eq!(
+            describe(&t.items),
+            "Ran 2 commands, edited a.rs, read 2 files, used web_search"
+        );
+        assert_eq!(patch_counts("--- a\n+++ b\n@@\n+x\n+y\n-z\n"), (2, 1));
     }
 
     #[test]

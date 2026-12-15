@@ -370,7 +370,11 @@ function mirror(mode) {
     // Some screens animate; 12 frames a second is plenty over a network.
     const wait = drawn + 80 - Date.now();
     if (wait > 0) {
-      later ??= setTimeout(mode.renderer.doRender, wait);
+      // Timers can fire a moment early, so it has to be able to set another.
+      later ??= setTimeout(() => {
+        later = undefined;
+        mode.renderer.doRender();
+      }, wait);
       return;
     }
     clearTimeout(later);

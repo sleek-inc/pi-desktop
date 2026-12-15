@@ -57,9 +57,11 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(1200.), px(780.)),
+                size(px(1360.), px(860.)),
                 cx,
             ))),
+            // Room for the three columns at their narrowest.
+            window_min_size: Some(size(px(860.), px(520.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("Pi Desktop".into()),
                 ..Default::default()

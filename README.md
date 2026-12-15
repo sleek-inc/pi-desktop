@@ -3,10 +3,11 @@
 An experience like Claude Desktop, built on any remote [`pi`](https://pi.dev) session.
 
 Run `pi --rc` in a folder of codebases and that terminal becomes a headless
-project server: every subfolder is a project, every session runs as its own
-`pi --mode rpc` process in its own git worktree, and clients reach it through
-a relay over outbound WebSockets. Pi Desktop (and, for now, the `pdctl` CLI)
-shows hosts, projects and sessions and streams them live.
+project server. Every subfolder is a project with a *coordinator* you talk to.
+It starts *threads* for the work: independent pi sessions, each with its own
+process and git worktree, that run at the same time and report back. Clients
+reach the host through a relay over outbound WebSockets: Pi Desktop, and the
+`pdctl` CLI.
 
 Everything between host and clients is sealed end to end. The relay routes
 and stores ciphertext only: it never sees prompts, output, code, file paths
@@ -17,7 +18,7 @@ or project names.
 ┌──────────────────────┐   wss   ┌────────────┐   wss   ┌──────────────────┐
 │ pi --rc (supervisor) │ ──────▶ │  pi-relay  │ ◀────── │ Pi Desktop/pdctl │
 │  api/  web/  infra/  │         │ ordered log│         └──────────────────┘
-│  pi --mode rpc × N   │         └────────────┘
+│  pi × N              │         └────────────┘
 └──────────────────────┘
 ```
 
@@ -55,7 +56,9 @@ pi -e ~/path/to/pi-desktop/packages/pi-rc --rc
 # 3. from anywhere: pair once, then use it
 ./target/debug/pdctl pair K7P2-9XQM-4TWD-HC3A
 ./target/debug/pdctl projects
-./target/debug/pdctl start api "add a test for the parser"
+./target/debug/pdctl ask api "add a test for the parser, and look into the slow build"
+./target/debug/pdctl sessions api
+./target/debug/pdctl start api "add a test for the parser"   # a thread of your own
 ./target/debug/pdctl send <session-id-prefix> "now run it"
 ./target/debug/pdctl attach <session-id-prefix> --after 0
 ./target/debug/pdctl close <session-id-prefix> --action remove
@@ -67,12 +70,30 @@ Or use the app instead of `pdctl`:
 cargo run -p pi-desktop
 ```
 
-It asks for the relay address and the pairing code once, then shows your
-hosts and their projects on the left, a project's sessions in the middle, and
-the selected session on the right. Writing a message with no session selected
-starts a new one in its own worktree. Enter sends; while pi works, Send queues
-a follow-up and Steer interrupts with new guidance; Stop aborts the run. Linux
-builds need the usual GPUI libraries (xkbcommon, wayland, vulkan, fontconfig).
+It asks for the relay address and the pairing code once. Then it has three
+columns. On the left are the host's folders, as pinned projects. In the middle
+is the project's coordinator. On the right are its threads, grouped by whether
+they need you, work or are idle; click one to open it there, next to the
+coordinator.
+
+**Coordinator and threads.** Tell the coordinator what you want. It answers
+questions and does look-ups itself, and starts a thread for each piece of work
+that changes files. A thread's result comes back to the coordinator by itself,
+which tells you about it. Threads can't see each other: one that needs
+something from another asks the coordinator, which passes it on, down to the
+branch to merge. You can also write in any thread, or start one yourself with
+the plus. The coordinator isn't woken for those runs, but hears about them the
+next time you talk to it. It has its own worktree, which follows the project's
+base branch, and no tools to edit files. `/new` in the coordinator starts it
+over and keeps the old conversation as a thread.
+
+**Reading along.** What pi does between two replies is folded into one line,
+such as "Ran 3 commands, read 2 files". Click it for the steps, and a step for
+the whole command and its output, or the patch of an edit.
+
+Enter sends; while pi works, sending queues a follow-up, Steer puts it into the
+current run, and Esc or the square stops the run. Linux builds need the usual
+GPUI libraries (xkbcommon, wayland, vulkan, fontconfig).
 
 **pi's own interface.** Each session runs pi's real interactive mode on the
 host, without a terminal, and the app shows what pi and its extensions draw
@@ -109,9 +130,10 @@ checkout of the base branch (it must be on that branch and clean; nothing is
 pushed), *Commit and push* the branch with a link to open a pull request on
 GitHub, or *Discard* the worktree and branch.
 
-**Other parity bits.** Edit tool cards show their patch; a desktop
-notification when a session in the background finishes. A project with its own `.pi` folder asks once
-whether to load those settings, and the answer is remembered.
+**Other parity bits.** A desktop notification says when a coordinator you
+aren't looking at, or a thread you wrote to, is done. A project with its own
+`.pi` folder asks once whether to load those settings, and the answer is
+remembered.
 
 **Host config.** An optional `<root>/.pi-rc.json` sets a setup command per
 project, run in each new worktree before pi starts (its output shows in the
@@ -212,7 +234,7 @@ Installers register the `pidesktop://` scheme, so pairing links from the
 |---|---|---|---|
 | `--rc-relay` | `--relay` | `PI_RC_RELAY` | `ws://127.0.0.1:8787/ws` |
 | `--rc-token` | `--token` | `PI_RC_TOKEN` | none |
-| `--rc-capacity` | `--capacity` | `PI_RC_CAPACITY` | 8 |
+| `--rc-capacity` | `--capacity` | `PI_RC_CAPACITY` | 8 threads at once; idle ones stop to make room |
 | `--rc-depth` | `--depth` | `PI_RC_DEPTH` | 1 (2 also expands `org/repo`) |
 | `--rc-model` | `--model` | `PI_RC_MODEL` | pi's default |
 
@@ -239,6 +261,7 @@ node packages/pi-rc/scripts/seal-vectors.ts && cargo test -p pi-seal
 - **M1** Relay on MongoDB, pairing with key commitment, end-to-end sealing, docker compose. *(done)*
 - **M2** GPUI desktop app: hosts, projects, sessions, streaming transcript, prompt, stop and steer. *(done)*
 - **M3** Parity: tool cards, diffs and finish actions, pickers, trust prompts, notifications, idle reaping. *(done; forks still to come)*
+- **Coordinators** One per project, with threads, as in Claude's Projects. *(done)*
 - **M4** Installers and release pipeline, hosted relay with accounts, worktrees from pull requests. *(done; signing needs certificates, billing needs a provider)*
 
 ## License

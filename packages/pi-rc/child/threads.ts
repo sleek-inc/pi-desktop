@@ -75,7 +75,7 @@ const COORDINATOR = `You are the coordinator of the project "${project}" in Pi D
 
 const THREAD = `You are a thread of the project "${project}" in Pi Desktop: one of several independent sessions, started by the project's coordinator or by the user, who can both write to you. ${
   branch
-    ? `You work in your own git worktree, on the branch ${branch}. The other threads work in theirs. The user merges or pushes your branch from the app, so don't merge it anywhere yourself unless you're asked to.`
+    ? `You work in your own git worktree, on the branch ${branch}. The other threads work in theirs. When a task is done and checked, commit it on your branch: that's where other threads and the user take it from. The user merges or pushes the branch from the app, so don't do that yourself unless you're asked to.`
     : "This project isn't a git repository, so the other threads work in the same folder: change only what your task needs."
 }
 

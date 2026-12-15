@@ -824,7 +824,7 @@ export class Supervisor {
     this.checkRoom();
     const t = await this.createSession(project, { name: clip(p.title.replace(/\s+/g, " ").trim(), 80) || "Untitled", from: p.base });
     t.rec.report = true;
-    t.rec.firstMessage = p.prompt.slice(0, 200);
+    t.rec.firstMessage = previewOf(p.prompt);
     this.index.put(t.rec);
     this.announce(t);
     void this.hold(t, async () => {
@@ -1180,8 +1180,14 @@ export class Supervisor {
   private async finishSession(l: Live, action: "merge" | "push" | "discard", message?: string) {
     const wt = l.rec.worktree;
     if (!wt) throw new Error("this project isn't a git repository, so there is no branch to finish");
+    // The coordinator wonders otherwise where a thread or its work went.
+    const tell = (what: string) => {
+      const c = this.coordinatorOf(l.rec.projectId);
+      if (c && c !== l) this.addNote(c, `The user ${what} (thread ${shortId(l.rec.id)} "${this.title(l)}").`);
+    };
     if (action === "discard") {
       await this.closeSession(l.rec.id, "discard");
+      tell(`discarded ${wt.branch} and its thread`);
       return { summary: `Discarded ${wt.branch} and its worktree.` };
     }
     if (l.state === "running") throw new Error("pi is still working; stop it or wait until it's done");
@@ -1189,6 +1195,7 @@ export class Supervisor {
     if (action === "push") {
       const url = await pushBranch(wt.path, wt.branch, wt.base);
       this.note(`${this.label(l)}: pushed ${wt.branch}`);
+      tell(`pushed ${wt.branch}`);
       return {
         summary: `${committed ? "Committed the remaining changes and pushed" : "Pushed"} ${wt.branch}.`,
         ...(url ? { url } : {}),
@@ -1199,6 +1206,7 @@ export class Supervisor {
     await this.stopSession(l);
     const merged = await mergeInto(repo, wt.branch, into);
     await this.closeSession(l.rec.id, "discard");
+    tell(`merged ${wt.branch} into ${merged}, which closed its thread`);
     return {
       summary: `Merged ${wt.branch} into ${merged} in the project's checkout and removed the worktree. Nothing was pushed.`,
     };

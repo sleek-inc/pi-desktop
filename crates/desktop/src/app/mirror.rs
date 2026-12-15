@@ -45,12 +45,20 @@ impl AppView {
         });
         // pi's system theme is made of the app's colors.
         let theme = cx.observe_global_in::<gpui_kit::component::Theme>(window, |v, _, cx| {
-            v.watch(false, cx);
+            for side in SIDES {
+                v.watch(side, false, cx);
+            }
         });
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(RENEW).await;
-                if this.update(cx, |v, cx| v.watch(true, cx)).is_err() {
+                let alive = this.update(cx, |v, cx| {
+                    for side in SIDES {
+                        v.watch(side, true, cx);
+                    }
+                    cx.notify(); // "5m" becomes "6m"
+                });
+                if alive.is_err() {
                     return;
                 }
             }
@@ -59,17 +67,30 @@ impl AppView {
         vec![keys, theme]
     }
 
-    fn shown_ui(&self) -> Option<&SessionUi> {
-        self.ui.get(self.session.as_ref()?)
+    fn shown_ui(&self, side: Side) -> Option<&SessionUi> {
+        self.ui.get(self.pane(side).session.as_ref()?)
+    }
+
+    /// Nobody looks at this session here anymore.
+    pub(super) fn ui_unwatch(&mut self, session: String, cx: &mut Context<Self>) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let req = AppRequest::UiCommand {
+            session_id: session,
+            command: json!({"type": "rc_watch", "on": false}),
+        };
+        self.call(&host, req, cx, |_, _: anyhow::Result<Value>, _| {});
     }
 
     fn ui_command(
         &mut self,
+        side: Side,
         command: Value,
         cx: &mut Context<Self>,
         done: impl FnOnce(&mut Self, anyhow::Result<Value>, &mut Context<Self>) + 'static,
     ) {
-        let (Some(host), Some(sid)) = (self.host.clone(), self.session.clone()) else {
+        let (Some(host), Some(sid)) = (self.host.clone(), self.pane(side).session.clone()) else {
             return;
         };
         let req = AppRequest::UiCommand {
@@ -81,9 +102,9 @@ impl AppView {
 
     /// Ask for the shown session's interface, at this window's size and in
     /// this app's colors.
-    pub(super) fn watch(&mut self, renew: bool, cx: &mut Context<Self>) {
-        let (cols, rows) = self.grid;
-        if cols == 0 || self.session.is_none() {
+    pub(super) fn watch(&mut self, side: Side, renew: bool, cx: &mut Context<Self>) {
+        let (cols, rows) = self.pane(side).grid;
+        if cols == 0 || self.pane(side).session.is_none() {
             return;
         }
         let mut command = json!({
@@ -95,34 +116,40 @@ impl AppView {
         if renew {
             command["renew"] = json!(true);
         }
-        let asked = self.session.clone();
-        let opening = std::mem::take(&mut self.opening);
-        self.ui_command(command, cx, move |v, r, cx| {
+        let asked = self.pane(side).session.clone();
+        let opening = std::mem::take(&mut self.pane_mut(side).opening);
+        self.ui_command(side, command, cx, move |v, r, cx| {
             // A forked session starts with the message it forked from.
             if let Ok(data) = r
                 && opening
-                && v.session == asked
+                && v.pane(side).session == asked
                 && let Some(text) = data["editor_text"].as_str()
                 && !text.is_empty()
-                && v.prompt.read(cx).value().is_empty()
+                && v.pane(side).prompt.read(cx).value().is_empty()
             {
-                v.edit_prompt(text.to_string(), None, false);
+                v.edit_prompt(side, text.to_string(), None, false);
             }
         });
     }
 
-    pub(super) fn edit_prompt(&mut self, text: String, cursor: Option<(u32, u32)>, send: bool) {
-        self.prompt_edit = Some(PromptEdit { text, cursor, send });
+    pub(super) fn edit_prompt(
+        &mut self,
+        side: Side,
+        text: String,
+        cursor: Option<(u32, u32)>,
+        send: bool,
+    ) {
+        self.pane_mut(side).prompt_edit = Some(PromptEdit { text, cursor, send });
     }
 
     pub(super) fn on_ui_update(&mut self, sid: String, update: &Value, cx: &mut Context<Self>) {
-        let shown = self.session.as_ref() == Some(&sid);
+        let side = self.side_of(&sid);
         if update["ui"].is_object() {
             let changed = &update["ui"];
             self.ui.entry(sid.clone()).or_default().apply(changed);
-            if shown {
+            if let Some(side) = side {
                 if let Some(text) = changed["editor_text"].as_str() {
-                    self.edit_prompt(text.to_string(), None, false);
+                    self.edit_prompt(side, text.to_string(), None, false);
                 }
                 // The footer shows the model, so it changes with it.
                 if changed.get("footer").is_some() {
@@ -130,7 +157,7 @@ impl AppView {
                 }
             }
         }
-        if !shown {
+        if side.is_none() {
             return;
         }
         if let Some(text) = update["clipboard"].as_str() {
@@ -143,58 +170,71 @@ impl AppView {
 
     /// Show a session wherever it is, such as one made by `/new` or `/fork`.
     fn open_session(&mut self, id: String, cx: &mut Context<Self>) {
-        let project = self
-            .sessions
-            .values()
-            .flatten()
-            .find(|s| s.id == id)
-            .map(|s| s.project_id.clone());
-        if let Some(p) = project {
+        let found = self
+            .summary(&id)
+            .map(|s| (s.project_id.clone(), s.role == SessionRole::Coordinator));
+        if let (Some((p, coordinator)), Some(host)) = (found, self.host.clone()) {
             if self.project.as_ref() != Some(&p) {
-                self.select_project(p.clone(), cx);
+                self.select_project(host, p, cx);
             } else {
                 self.load_sessions(&p, cx);
             }
+            if coordinator {
+                self.attach_coordinator(cx);
+                return;
+            }
         }
-        self.select_session(id, cx);
+        self.open_thread(id, cx);
     }
 
     // ---- keys ----------------------------------------------------------------
 
     /// Returns whether the key was used.
     fn on_keystroke(&mut self, k: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.session.is_some() && self.ui_focus.is_focused(window) {
-            let m = k.modifiers;
-            if k.key == "v" && (m.platform || m.control) && !m.alt {
-                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    self.send_key(surface::encode_paste(&text), cx);
-                }
-                return true;
+        for side in SIDES {
+            let pane = self.pane(side);
+            if pane.session.is_some() && pane.ui_focus.is_focused(window) {
+                return self.on_pi_key(side, k, cx);
             }
-            // Cmd+Q and friends are the app's. Elsewhere that's Ctrl+Q.
-            let quit = k.key == "q" && m.control && !cfg!(target_os = "macos");
-            if m.platform || quit {
-                return false;
+            if pane.prompt.focus_handle(cx).is_focused(window) {
+                return self.on_prompt_key(side, k, cx);
             }
-            if let Some(data) = surface::encode_key(k) {
-                self.send_key(data, cx);
+        }
+        false
+    }
+
+    /// A key while something of pi's has the keyboard.
+    fn on_pi_key(&mut self, side: Side, k: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let m = k.modifiers;
+        if k.key == "v" && (m.platform || m.control) && !m.alt {
+            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                self.send_key(side, surface::encode_paste(&text), cx);
             }
             return true;
         }
-        if !self.prompt.focus_handle(cx).is_focused(window) {
+        // Cmd+Q and friends are the app's. Elsewhere that's Ctrl+Q.
+        let quit = k.key == "q" && m.control && !cfg!(target_os = "macos");
+        if m.platform || quit {
             return false;
         }
+        if let Some(data) = surface::encode_key(k) {
+            self.send_key(side, data, cx);
+        }
+        true
+    }
+
+    fn on_prompt_key(&mut self, side: Side, k: &Keystroke, cx: &mut Context<Self>) -> bool {
         let plain = !k.modifiers.modified();
-        if self.completion.is_some() && plain {
+        if self.pane(side).completion.is_some() && plain {
             match k.key.as_str() {
-                "up" => self.move_completion(-1, cx),
-                "down" => self.move_completion(1, cx),
-                "tab" => self.accept_completion(false, cx),
+                "up" => self.move_completion(side, -1, cx),
+                "down" => self.move_completion(side, 1, cx),
+                "tab" => self.accept_completion(side, false, cx),
                 // Like in pi: Enter on a command runs it, on anything else
                 // fills it in.
-                "enter" => self.accept_completion(true, cx),
+                "enter" => self.accept_completion(side, true, cx),
                 "escape" => {
-                    self.completion = None;
+                    self.pane_mut(side).completion = None;
                     cx.notify();
                 }
                 _ => return false,
@@ -202,54 +242,61 @@ impl AppView {
             return true;
         }
         if plain && k.key == "tab" {
-            self.complete(true, cx);
+            self.complete(side, true, cx);
             return true;
         }
         if plain && k.key == "escape" {
             let running = self
+                .pane(side)
                 .session
                 .as_ref()
                 .and_then(|s| self.transcripts.get(s))
                 .is_some_and(|t| t.running);
             if running {
-                self.stop(cx);
+                self.stop(side, cx);
             }
             return running;
         }
         let name = surface::normalize_key(&surface::key_name(k));
-        if self.shown_ui().is_some_and(|u| u.shortcuts.contains(&name))
+        if self
+            .shown_ui(side)
+            .is_some_and(|u| u.shortcuts.contains(&name))
             && let Some(data) = surface::encode_key(k)
         {
-            self.send_key(data, cx);
+            self.send_key(side, data, cx);
             return true;
         }
         false
     }
 
     /// One request at a time, so keys arrive in order.
-    fn send_key(&mut self, data: String, cx: &mut Context<Self>) {
-        self.keys.push(data);
-        self.flush_keys(cx);
+    fn send_key(&mut self, side: Side, data: String, cx: &mut Context<Self>) {
+        self.pane_mut(side).keys.push(data);
+        self.flush_keys(side, cx);
     }
 
-    fn flush_keys(&mut self, cx: &mut Context<Self>) {
-        if self.keys_busy || self.keys.is_empty() || self.client.is_none() {
+    fn flush_keys(&mut self, side: Side, cx: &mut Context<Self>) {
+        let no_client = self.client.is_none();
+        let pane = self.pane_mut(side);
+        if pane.keys_busy || pane.keys.is_empty() || no_client {
             return;
         }
-        self.keys_busy = true;
-        let data = std::mem::take(&mut self.keys);
-        self.ui_command(json!({"type": "rc_input", "data": data}), cx, |v, r, cx| {
-            v.keys_busy = false;
+        pane.keys_busy = true;
+        let data = std::mem::take(&mut pane.keys);
+        let command = json!({"type": "rc_input", "data": data});
+        self.ui_command(side, command, cx, move |v, r, cx| {
+            v.pane_mut(side).keys_busy = false;
             if let Err(e) = r {
-                v.keys.clear();
-                v.notice = Some((true, format!("pi didn't get that: {e}").into()));
+                v.pane_mut(side).keys.clear();
+                v.tell(side, true, format!("pi didn't get that: {e}"));
             }
-            v.flush_keys(cx);
+            v.flush_keys(side, cx);
         });
     }
 
     fn click(
         &mut self,
+        side: Side,
         region: &'static str,
         index: usize,
         x: usize,
@@ -259,32 +306,40 @@ impl AppView {
         let command = json!({
             "type": "rc_mouse", "kind": "click", "region": region, "index": index, "x": x, "y": y,
         });
-        self.ui_command(command, cx, |_, _, _| {});
+        self.ui_command(side, command, cx, |_, _, _| {});
     }
 
-    fn wheel(&mut self, region: &'static str, index: usize, lines: f32, cx: &mut Context<Self>) {
-        self.wheel += lines;
-        if self.keys_busy || self.wheel.abs() < 1. {
+    fn wheel(
+        &mut self,
+        side: Side,
+        region: &'static str,
+        index: usize,
+        lines: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.pane_mut(side);
+        pane.wheel += lines;
+        if pane.keys_busy || pane.wheel.abs() < 1. {
             return;
         }
-        let delta = if self.wheel > 0. { -1 } else { 1 };
-        self.wheel = 0.;
-        self.keys_busy = true;
+        let delta = if pane.wheel > 0. { -1 } else { 1 };
+        pane.wheel = 0.;
+        pane.keys_busy = true;
         let command = json!({
             "type": "rc_mouse", "kind": "wheel", "region": region, "index": index,
             "x": 2, "y": 2, "delta": delta,
         });
-        self.ui_command(command, cx, |v, _, cx| {
-            v.keys_busy = false;
-            v.flush_keys(cx);
+        self.ui_command(side, command, cx, move |v, _, cx| {
+            v.pane_mut(side).keys_busy = false;
+            v.flush_keys(side, cx);
         });
     }
 
     // ---- completions -----------------------------------------------------------
 
     /// The prompt's text and cursor, the column in UTF-16 units like pi's.
-    fn prompt_cursor(&self, cx: &App) -> (String, u32, u32) {
-        let state = self.prompt.read(cx);
+    fn prompt_cursor(&self, side: Side, cx: &App) -> (String, u32, u32) {
+        let state = self.pane(side).prompt.read(cx);
         let at = state.cursor_position();
         let text = state.value().to_string();
         let col = text
@@ -298,22 +353,27 @@ impl AppView {
         (text, at.line, col)
     }
 
-    pub(super) fn on_prompt_change(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn on_prompt_change(&mut self, side: Side, cx: &mut Context<Self>) {
+        let text = self.pane(side).prompt.read(cx).value().to_string();
         // Text that was just filled in doesn't open another menu.
-        if self.filled_in.as_deref() != Some(self.prompt.read(cx).value().as_ref()) {
-            self.filled_in = None;
-            self.complete(false, cx);
+        if self.pane(side).filled_in.as_ref() != Some(&text) {
+            self.pane_mut(side).filled_in = None;
+            self.complete(side, false, cx);
         }
         // Extensions can read the prompt.
-        let text = self.prompt.read(cx).value().to_string();
-        let asked = self.session.clone();
+        let asked = self.pane(side).session.clone();
+        if asked.is_none() {
+            return;
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(400))
                 .await;
             let _ = this.update(cx, |v, cx| {
-                if v.session == asked && v.prompt.read(cx).value().as_ref() == text {
-                    v.ui_command(json!({"type": "rc_editor", "text": text}), cx, |_, _, _| {});
+                let pane = v.pane(side);
+                if pane.session == asked && pane.prompt.read(cx).value().as_ref() == text {
+                    let command = json!({"type": "rc_editor", "text": text});
+                    v.ui_command(side, command, cx, |_, _, _| {});
                 }
             });
         })
@@ -322,8 +382,8 @@ impl AppView {
 
     /// Ask for completions where pi would: commands and their arguments,
     /// `@` files, an extension's own triggers, or anywhere with Tab.
-    fn complete(&mut self, force: bool, cx: &mut Context<Self>) {
-        let (text, line, col) = self.prompt_cursor(cx);
+    fn complete(&mut self, side: Side, force: bool, cx: &mut Context<Self>) {
+        let (text, line, col) = self.prompt_cursor(side, cx);
         let before: String = {
             let mut left = col as usize;
             text.split('\n')
@@ -339,33 +399,33 @@ impl AppView {
         };
         let token = before.rsplit(char::is_whitespace).next().unwrap_or("");
         let triggers = self
-            .shown_ui()
+            .shown_ui(side)
             .map(|u| u.triggers.clone())
             .unwrap_or_default();
         let wanted = force
             || (line == 0 && before.starts_with('/'))
             || token.starts_with('@')
             || triggers.iter().any(|t| token.starts_with(t.as_str()));
-        self.completion_asked += 1;
+        self.pane_mut(side).completion_asked += 1;
         if !wanted || text.is_empty() {
-            self.completion = None;
+            self.pane_mut(side).completion = None;
             cx.notify();
             return;
         }
-        if self.session.is_none() {
-            self.complete_locally(&before, cx);
+        if self.pane(side).session.is_none() {
+            self.complete_locally(side, &before, cx);
             return;
         }
-        let asked = self.completion_asked;
+        let asked = self.pane(side).completion_asked;
         let command = json!({
             "type": "rc_complete", "text": text, "line": line, "col": col, "force": force,
         });
-        self.ui_command(command, cx, move |v, r, cx| {
-            if v.completion_asked != asked {
+        self.ui_command(side, command, cx, move |v, r, cx| {
+            if v.pane(side).completion_asked != asked {
                 return;
             }
             let Ok(data) = r else {
-                v.completion = None;
+                v.pane_mut(side).completion = None;
                 return;
             };
             let items: Vec<Suggestion> = data["items"]
@@ -388,27 +448,27 @@ impl AppView {
                 .position(|s| !prefix.is_empty() && value(s) == prefix)
                 .or_else(|| items.iter().position(|s| value(s).starts_with(&prefix)))
                 .unwrap_or(0);
-            v.completion = (!items.is_empty()).then(|| Completion {
+            v.pane_mut(side).completion = (!items.is_empty()).then(|| Completion {
                 prefix,
                 items,
                 selected,
                 local: false,
             });
             if only {
-                v.accept_completion(false, cx);
+                v.accept_completion(side, false, cx);
             }
         });
     }
 
     /// A prompt without a session completes from the project's command list.
-    fn complete_locally(&mut self, before: &str, cx: &mut Context<Self>) {
+    fn complete_locally(&mut self, side: Side, before: &str, cx: &mut Context<Self>) {
         let query = before.strip_prefix('/').unwrap_or("").to_lowercase();
         if !before.starts_with('/') || query.contains(char::is_whitespace) {
-            self.completion = None;
+            self.pane_mut(side).completion = None;
             return;
         }
         if self.commands.is_empty() {
-            self.load_commands(cx);
+            self.load_commands(side, cx);
         }
         let starts = |c: &&CommandInfo| c.name.to_lowercase().starts_with(&query);
         let contains = |c: &&CommandInfo| !starts(c) && c.name.to_lowercase().contains(&query);
@@ -426,7 +486,7 @@ impl AppView {
                 raw: Value::Null,
             })
             .collect();
-        self.completion = (!items.is_empty()).then(|| Completion {
+        self.pane_mut(side).completion = (!items.is_empty()).then(|| Completion {
             prefix: before.to_string(),
             items,
             selected: 0,
@@ -435,51 +495,56 @@ impl AppView {
         cx.notify();
     }
 
-    fn load_commands(&mut self, cx: &mut Context<Self>) {
+    fn load_commands(&mut self, side: Side, cx: &mut Context<Self>) {
         let (Some(host), Some(project)) = (self.host.clone(), self.project.clone()) else {
             return;
         };
         let req = AppRequest::ListCommands {
             project_id: project,
         };
-        self.call(&host, req, cx, |v, r: anyhow::Result<CommandList>, cx| {
-            if let Ok(list) = r
-                && !list.commands.is_empty()
-            {
-                v.commands = list.commands;
-                v.complete(false, cx);
-            }
-        });
+        self.call(
+            &host,
+            req,
+            cx,
+            move |v, r: anyhow::Result<CommandList>, cx| {
+                if let Ok(list) = r
+                    && !list.commands.is_empty()
+                {
+                    v.commands = list.commands;
+                    v.complete(side, false, cx);
+                }
+            },
+        );
     }
 
-    fn move_completion(&mut self, by: isize, cx: &mut Context<Self>) {
-        if let Some(c) = &mut self.completion {
+    fn move_completion(&mut self, side: Side, by: isize, cx: &mut Context<Self>) {
+        if let Some(c) = &mut self.pane_mut(side).completion {
             let n = c.items.len() as isize;
             c.selected = (c.selected as isize + by).rem_euclid(n) as usize;
         }
         cx.notify();
     }
 
-    fn accept_completion(&mut self, enter: bool, cx: &mut Context<Self>) {
-        let Some(c) = self.completion.take() else {
+    fn accept_completion(&mut self, side: Side, enter: bool, cx: &mut Context<Self>) {
+        let Some(c) = self.pane_mut(side).completion.take() else {
             return;
         };
-        self.completion_asked += 1;
+        self.pane_mut(side).completion_asked += 1;
         let item = &c.items[c.selected];
-        let (text, line, col) = self.prompt_cursor(cx);
+        let (text, line, col) = self.prompt_cursor(side, cx);
         // Enter runs a command from the command menu, and fills in everything
         // else, unless it's typed in full already.
         let command_menu = line == 0 && text.starts_with('/') && c.prefix.starts_with('/') && {
             !text.contains(char::is_whitespace)
         };
         if enter && !command_menu && item.raw["value"].as_str() == Some(&c.prefix) {
-            self.edit_prompt(text, None, true);
+            self.edit_prompt(side, text, None, true);
             cx.notify();
             return;
         }
         let send = enter && command_menu;
         if c.local {
-            self.edit_prompt(format!("/{} ", item.label), None, send);
+            self.edit_prompt(side, format!("/{} ", item.label), None, send);
             cx.notify();
             return;
         }
@@ -487,17 +552,18 @@ impl AppView {
             "type": "rc_apply", "text": text, "line": line, "col": col,
             "item": item.raw, "prefix": c.prefix,
         });
-        self.ui_command(command, cx, move |v, r, _| {
+        self.ui_command(side, command, cx, move |v, r, _| {
             let d = match r {
                 Ok(d) => d,
                 Err(e) => {
-                    v.notice = Some((true, format!("Couldn't complete that: {e}").into()));
+                    v.tell(side, true, format!("Couldn't complete that: {e}"));
                     return;
                 }
             };
             if let Some(text) = d["text"].as_str() {
                 let n = |v: &Value| v.as_u64().unwrap_or(0) as u32;
-                v.edit_prompt(text.to_string(), Some((n(&d["line"]), n(&d["col"]))), send);
+                let cursor = (n(&d["line"]), n(&d["col"]));
+                v.edit_prompt(side, text.to_string(), Some(cursor), send);
             }
         });
     }
@@ -506,30 +572,32 @@ impl AppView {
 
     /// Before drawing: keep pi's view the size of ours, put text into the
     /// prompt, and move the keyboard to whatever pi opened.
-    pub(super) fn sync_mirror(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let size = window.viewport_size();
+    pub(super) fn sync_mirror(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        let height = window.viewport_size().height;
         let cell = surface::cell_width(window, cx);
-        let width = size.width - px(220. + 260. + 24. + 26.);
+        // A screen's frame and padding take 26.
+        let width = chat::content_width(self.pane(side).width.get()) - px(26.);
         let grid = (
             (width / cell).max(30.) as usize,
-            ((size.height - px(48.)) / px(surface::LINE_HEIGHT)).max(10.) as usize,
+            ((height - px(48.)) / px(surface::LINE_HEIGHT)).max(10.) as usize,
         );
-        if grid != self.grid {
-            self.grid = grid;
+        // The pane's width is known from its first frame on.
+        if grid != self.pane(side).grid && self.pane(side).width.get() > px(0.) {
+            self.pane_mut(side).grid = grid;
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(150))
                     .await;
                 let _ = this.update(cx, |v, cx| {
-                    if v.grid == grid {
-                        v.watch(false, cx);
+                    if v.pane(side).grid == grid {
+                        v.watch(side, false, cx);
                     }
                 });
             })
             .detach();
         }
 
-        if let Some(edit) = self.prompt_edit.take() {
+        if let Some(edit) = self.pane_mut(side).prompt_edit.take() {
             let lines: Vec<&str> = edit.text.split('\n').collect();
             let (line, col) = edit.cursor.unwrap_or_else(|| {
                 let last = lines.last().unwrap_or(&"");
@@ -550,8 +618,9 @@ impl AppView {
                     fits
                 })
                 .count() as u32;
-            self.filled_in = Some(edit.text.clone());
-            self.prompt.update(cx, |s, cx| {
+            let pane = self.pane_mut(side);
+            pane.filled_in = Some(edit.text.clone());
+            pane.prompt.clone().update(cx, |s, cx| {
                 s.set_value(edit.text.clone(), window, cx);
                 s.set_cursor_position(
                     gpui_kit::component::input::Position::new(line, chars),
@@ -560,20 +629,33 @@ impl AppView {
                 );
             });
             if edit.send {
-                self.send(false, window, cx);
+                self.send(side, false, window, cx);
             } else {
-                self.on_prompt_change(cx);
+                self.on_prompt_change(side, cx);
             }
         }
 
-        let takes = self.shown_ui().is_some_and(SessionUi::takes_keys);
-        if takes != self.ui_took_keys {
-            self.ui_took_keys = takes;
+        let takes = self.shown_ui(side).is_some_and(SessionUi::takes_keys);
+        let pane = self.pane_mut(side);
+        if takes != pane.ui_took_keys {
+            pane.ui_took_keys = takes;
             if takes {
-                self.completion = None;
-                window.focus(&self.ui_focus, cx);
-            } else {
-                self.prompt.update(cx, |s, cx| s.focus(window, cx));
+                pane.completion = None;
+                let focus = pane.ui_focus.clone();
+                // Not while the user types in the other conversation.
+                let other = match side {
+                    Side::Coordinator => Side::Thread,
+                    Side::Thread => Side::Coordinator,
+                };
+                let other = self.pane(other);
+                let busy = other.ui_focus.is_focused(window)
+                    || (other.prompt.focus_handle(cx).is_focused(window)
+                        && !other.prompt.read(cx).value().is_empty());
+                if !busy {
+                    window.focus(&focus, cx);
+                }
+            } else if pane.ui_focus.is_focused(window) {
+                pane.prompt.clone().update(cx, |s, cx| s.focus(window, cx));
             }
         }
     }
@@ -590,10 +672,11 @@ impl AppView {
     /// An extension's header, above the conversation.
     pub(super) fn render_pi_header(
         &self,
+        side: Side,
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let ui = self.shown_ui()?;
+        let ui = self.shown_ui(side)?;
         (!ui.header.is_empty()).then(|| {
             div()
                 .flex_none()
@@ -609,6 +692,7 @@ impl AppView {
     /// A screen pi gives the keyboard to, in the app's frame.
     fn screen(
         &self,
+        side: Side,
         region: &'static str,
         lines: &[Line],
         window: &Window,
@@ -619,14 +703,15 @@ impl AppView {
         let view = cx.entity().downgrade();
         let on_click: surface::OnClick = std::rc::Rc::new(move |x, y, window, cx| {
             let _ = view.update(cx, |v, cx| {
-                window.focus(&v.ui_focus, cx);
-                v.click(region, 0, x, y + skipped, cx);
+                window.focus(&v.pane(side).ui_focus, cx);
+                v.click(side, region, 0, x, y + skipped, cx);
             });
         });
-        let focused = self.ui_focus.is_focused(window);
+        let ui_focus = &self.pane(side).ui_focus;
+        let focused = ui_focus.is_focused(window);
         v_flex()
-            .id(region)
-            .track_focus(&self.ui_focus)
+            .id(SharedString::from(format!("{region}-{side:?}")))
+            .track_focus(ui_focus)
             .w_full()
             .max_h(window.viewport_size().height * 0.7)
             .overflow_y_scroll()
@@ -638,10 +723,10 @@ impl AppView {
             .on_scroll(cx.listener(move |v, e: &ScrollEvent, _, cx| {
                 let lines =
                     e.delta.pixel_delta(px(surface::LINE_HEIGHT)).y / px(surface::LINE_HEIGHT);
-                v.wheel(region, 0, lines, cx);
+                v.wheel(side, region, 0, lines, cx);
             }))
             .child(surface::draw(
-                format!("pi-{region}"),
+                format!("pi-{region}-{side:?}"),
                 inner,
                 Some(on_click),
                 window,
@@ -653,16 +738,20 @@ impl AppView {
     /// What goes over everything else, where pi would put it.
     pub(super) fn render_overlays(
         &self,
+        side: Side,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let Some(ui) = self.shown_ui() else {
+        let Some(ui) = self.shown_ui(side) else {
             return vec![];
         };
         let theme = cx.theme().clone();
         let cell = surface::cell_width(window, cx);
         let own_focus = ui.dialog.is_none() && ui.editor.is_none();
         let overlays = ui.overlays.clone();
+        // pi's columns are centered in the pane, like everything else.
+        let pane = self.pane(side);
+        let left = ((pane.width.get() - cell * pane.grid.0 as f32) / 2.).max(px(0.));
         overlays
             .iter()
             .enumerate()
@@ -670,14 +759,14 @@ impl AppView {
                 let view = cx.entity().downgrade();
                 let on_click: surface::OnClick = std::rc::Rc::new(move |x, y, window, cx| {
                     let _ = view.update(cx, |v, cx| {
-                        window.focus(&v.ui_focus, cx);
-                        v.click("overlay", i, x, y, cx);
+                        window.focus(&v.pane(side).ui_focus, cx);
+                        v.click(side, "overlay", i, x, y, cx);
                     });
                 });
                 div()
-                    .id(("pi-overlay", i))
+                    .id(SharedString::from(format!("pi-overlay-{side:?}-{i}")))
                     .absolute()
-                    .left(px(24.) + cell * o.col as f32)
+                    .left(left + cell * o.col as f32)
                     .top(px(surface::LINE_HEIGHT) * o.row as f32)
                     .w(cell * o.width as f32 + px(2.))
                     .occlude()
@@ -687,14 +776,14 @@ impl AppView {
                     .border_color(theme.border)
                     .shadow_lg()
                     .bg(theme.popover)
-                    .when(own_focus && o.focused, |el| el.track_focus(&self.ui_focus))
+                    .when(own_focus && o.focused, |el| el.track_focus(&pane.ui_focus))
                     .on_scroll(cx.listener(move |v, e: &ScrollEvent, _, cx| {
                         let lines = e.delta.pixel_delta(px(surface::LINE_HEIGHT)).y
                             / px(surface::LINE_HEIGHT);
-                        v.wheel("overlay", i, lines, cx);
+                        v.wheel(side, "overlay", i, lines, cx);
                     }))
                     .child(surface::draw(
-                        format!("pi-overlay-{i}"),
+                        format!("pi-overlay-lines-{side:?}-{i}"),
                         &o.lines,
                         Some(on_click),
                         window,
@@ -708,14 +797,15 @@ impl AppView {
     /// The prompt, or what pi shows in its place, with pi's widgets around it.
     pub(super) fn render_prompt(
         &self,
+        side: Side,
         normal: AnyElement,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(ui) = self.shown_ui().cloned() else {
+        let Some(ui) = self.shown_ui(side).cloned() else {
             return v_flex()
                 .gap_2()
-                .child(self.render_completion(cx))
+                .child(self.render_completion(side, cx))
                 .child(normal)
                 .into_any_element();
         };
@@ -738,19 +828,21 @@ impl AppView {
             col = col.child(self.lines("pi-above", &ui.above, window, cx));
         }
         col = if let Some(d) = &ui.dialog {
-            col.child(self.screen("dialog", d, window, cx)).child(
+            col.child(self.screen(side, "dialog", d, window, cx)).child(
                 h_flex().justify_end().child(
                     Button::new("pi-cancel")
                         .small()
                         .ghost()
                         .label("Cancel")
-                        .on_click(cx.listener(|v, _, _, cx| v.send_key("\x1b".into(), cx))),
+                        .on_click(
+                            cx.listener(move |v, _, _, cx| v.send_key(side, "\x1b".into(), cx)),
+                        ),
                 ),
             )
         } else if let Some(e) = &ui.editor {
-            col.child(self.screen("editor", e, window, cx))
+            col.child(self.screen(side, "editor", e, window, cx))
         } else {
-            col.child(self.render_completion(cx)).child(normal)
+            col.child(self.render_completion(side, cx)).child(normal)
         };
         if !ui.below.is_empty() {
             col = col.child(self.lines("pi-below", &ui.below, window, cx));
@@ -761,9 +853,9 @@ impl AppView {
         col.into_any_element()
     }
 
-    fn render_completion(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_completion(&self, side: Side, cx: &mut Context<Self>) -> AnyElement {
         const SHOWN: usize = 9;
-        let Some(c) = &self.completion else {
+        let Some(c) = &self.pane(side).completion else {
             return div().into_any_element();
         };
         let theme = cx.theme().clone();
@@ -801,10 +893,10 @@ impl AppView {
                             .child(item.description.clone()),
                     )
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        if let Some(c) = &mut v.completion {
+                        if let Some(c) = &mut v.pane_mut(side).completion {
                             c.selected = i;
                         }
-                        v.accept_completion(false, cx);
+                        v.accept_completion(side, false, cx);
                     })),
             );
         }
