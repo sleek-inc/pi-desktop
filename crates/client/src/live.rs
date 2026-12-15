@@ -236,6 +236,7 @@ async fn run(
     mut commands: mpsc::UnboundedReceiver<Command>,
     updates: mpsc::UnboundedSender<Update>,
 ) {
+    crate::init_tls();
     let mut st = State {
         identity,
         config,
@@ -268,7 +269,7 @@ async fn run(
         if let Some((_, _, reply)) = st.pairing.take() {
             let _ = reply.send(Err(anyhow!("connection lost: {err}")));
         }
-        st.emit(Update::Connection(ConnState::Offline(err)));
+        st.emit(Update::Connection(ConnState::Offline(err.clone())));
         // Wait out the backoff, but keep answering commands meanwhile.
         let sleep = tokio::time::sleep(backoff);
         tokio::pin!(sleep);
@@ -277,8 +278,8 @@ async fn run(
                 _ = &mut sleep => break,
                 cmd = commands.recv() => match cmd {
                     None => return,
-                    Some(Command::Call { reply, .. }) => { let _ = reply.send(Err(anyhow!("offline"))); }
-                    Some(Command::Pair { reply, .. }) => { let _ = reply.send(Err(anyhow!("offline"))); }
+                    Some(Command::Call { reply, .. }) => { let _ = reply.send(Err(anyhow!("offline: {err}"))); }
+                    Some(Command::Pair { reply, .. }) => { let _ = reply.send(Err(anyhow!("offline: {err}"))); }
                     Some(Command::Subscribe { session_id, after }) => { st.subs.insert(session_id, after); }
                     Some(Command::Unsubscribe { session_id }) => { st.subs.remove(&session_id); }
                 }

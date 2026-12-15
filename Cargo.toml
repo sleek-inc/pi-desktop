@@ -22,6 +22,9 @@ anyhow = "1"
 thiserror = "2"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
+# One TLS crypto provider for every client: aws-lc-rs, which offers the hybrid
+# post-quantum X25519MLKEM768 key exchange first.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # Crypto (scrypt for pairing, ML-KEM) is slow unoptimized; optimize deps in dev.

@@ -6113,6 +6113,7 @@ dependencies = [
  "futures-util",
  "pi-protocol",
  "pi-seal",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

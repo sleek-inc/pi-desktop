@@ -253,9 +253,16 @@ impl AppView {
         self._pump = Some(cx.spawn(async move |this, cx| {
             while let Some(u) = updates.recv().await {
                 if this.update(cx, |view, cx| view.on_update(u, cx)).is_err() {
-                    break;
+                    return;
                 }
             }
+            // The connection task ended on its own, so it crashed. Forget it:
+            // the next attempt starts a new one.
+            let _ = this.update(cx, |view, cx| {
+                view.client = None;
+                view.conn = ConnState::Offline("the connection stopped unexpectedly".into());
+                cx.notify();
+            });
         }));
     }
 
@@ -492,8 +499,9 @@ impl AppView {
             for _ in 0..10 {
                 match &result {
                     Err(e)
-                        if e.to_string().contains("offline")
-                            || e.to_string().contains("connection lost") =>
+                        if !e.to_string().contains("token")
+                            && (e.to_string().contains("offline")
+                                || e.to_string().contains("connection lost")) =>
                     {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(500))

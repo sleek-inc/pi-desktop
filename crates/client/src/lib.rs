@@ -22,6 +22,13 @@ use std::path::{Path, PathBuf};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
+/// Pick the TLS crypto provider. Dependencies enable more than one, and rustls
+/// panics on the first `wss://` connection rather than choose between them.
+fn init_tls() {
+    // An error means one is installed already, which is just as good.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairedHost {
     pub relay: String,
@@ -164,6 +171,7 @@ pub struct Conn {
 
 impl Conn {
     pub async fn open(relay: &str, token: Option<String>, identity: Identity) -> Result<Self> {
+        init_tls();
         let (ws, _) = connect_async(relay)
             .await
             .with_context(|| format!("connecting to {relay}"))?;
@@ -512,4 +520,15 @@ pub fn default_identity_path(program: &str) -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("pi-desktop").join(format!("{program}.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    /// Without one, every `wss://` connection panics.
+    #[test]
+    fn tls_has_one_provider() {
+        super::init_tls();
+        super::init_tls();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
 }
