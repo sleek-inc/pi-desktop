@@ -21,6 +21,12 @@ export interface SessionRecord {
   firstMessage?: string;
   /** GitHub pull request the worktree started from. */
   pullRequest?: number;
+  /** pi's own session file, once pi moved the session to a new file (a fork). */
+  piSession?: string;
+  /** One-shot: fork this pi session file on the first start. */
+  forkFrom?: string;
+  /** One-shot: then fork again from this entry (an earlier user message). */
+  forkEntry?: string;
   /** Last seq this host assigned in the session's log. */
   seq: number;
 }

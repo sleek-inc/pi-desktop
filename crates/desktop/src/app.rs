@@ -20,8 +20,8 @@ use pi_client::Identity;
 use pi_client::live::{self, ConnState, Handle, Update};
 use pi_protocol::HostInfo;
 use pi_protocol::app::{
-    AppRequest, BaseChoice, FinishAction, FinishResult, HostUpdate, ProjectInfo, SessionDiff,
-    SessionState, SessionSummary,
+    AppRequest, BaseChoice, CommandInfo, CommandList, FinishAction, FinishResult, HostUpdate,
+    ProjectInfo, SessionDiff, SessionState, SessionSummary,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -67,6 +67,8 @@ pub struct AppView {
     finishing: bool,
     /// Prompt ids whose text input is created on the next render.
     pending_inputs: Vec<String>,
+    /// Slash commands for the selected project and session.
+    commands: Option<CommandList>,
 }
 
 fn state_label(s: SessionState) -> &'static str {
@@ -114,8 +116,17 @@ impl AppView {
         let mut subs = vec![cx.observe(&scroller, |_, _, cx| cx.notify())];
         subs.push(
             cx.subscribe_in(&prompt, window, |this, _, event, window, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = event {
-                    this.send(false, window, cx);
+                match event {
+                    InputEvent::PressEnter { shift: false, .. } => this.send(false, window, cx),
+                    // The command menu follows what's typed.
+                    InputEvent::Change => {
+                        if this.commands.is_none() && this.prompt.read(cx).value().starts_with('/')
+                        {
+                            this.load_commands(cx);
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             }),
         );
@@ -158,6 +169,7 @@ impl AppView {
             session_model: HashMap::new(),
             models: vec![],
             prompt_inputs: HashMap::new(),
+            commands: None,
             finishing: false,
             pending_inputs: vec![],
             _subscriptions: subs,
@@ -517,9 +529,86 @@ impl AppView {
     fn select_project(&mut self, id: String, cx: &mut Context<Self>) {
         self.project = Some(id.clone());
         self.session = None;
+        self.commands = None;
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
         self.load_sessions(&id, cx);
         cx.notify();
+    }
+
+    /// Built-ins plus the session's extension, template and skill commands.
+    fn load_commands(&mut self, cx: &mut Context<Self>) {
+        let (Some(host), Some(project)) = (self.host.clone(), self.project.clone()) else {
+            return;
+        };
+        let req = AppRequest::ListCommands {
+            project_id: project,
+            session_id: self.session.clone(),
+        };
+        self.call(&host, req, cx, |view, r: anyhow::Result<CommandList>, _| {
+            if let Ok(list) = r {
+                view.commands = Some(list);
+            }
+        });
+    }
+
+    /// Commands matching what's typed after `/`, before any space.
+    fn command_matches(&self, cx: &App) -> Vec<CommandInfo> {
+        let text = self.prompt.read(cx).value();
+        let Some(q) = text.strip_prefix('/') else {
+            return vec![];
+        };
+        if q.contains(char::is_whitespace) {
+            return vec![];
+        }
+        let Some(list) = &self.commands else {
+            return vec![];
+        };
+        let q = q.to_lowercase();
+        let mut out: Vec<CommandInfo> = list
+            .commands
+            .iter()
+            .chain(list.builtins.iter())
+            .filter(|c| c.name.to_lowercase().starts_with(&q))
+            .cloned()
+            .collect();
+        if out.len() < 8 {
+            let more: Vec<CommandInfo> = list
+                .commands
+                .iter()
+                .chain(list.builtins.iter())
+                .filter(|c| {
+                    !c.name.to_lowercase().starts_with(&q) && c.name.to_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+            out.extend(more);
+        }
+        out.truncate(8);
+        out
+    }
+
+    /// What a command's response asks this device to do.
+    fn apply_command_result(&mut self, data: &serde_json::Value, cx: &mut Context<Self>) {
+        if let Some(text) = data["copy"].as_str() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+            self.notice = Some((false, "Copied the last reply to the clipboard.".into()));
+        }
+        if let (Some(name), Some(b64)) = (
+            data["download"]["name"].as_str(),
+            data["download"]["base64"].as_str(),
+        ) {
+            self.notice = Some(match save_download(name, b64) {
+                Ok(path) => (false, format!("Saved {}", path.display()).into()),
+                Err(e) => (true, format!("Couldn't save {name}: {e}").into()),
+            });
+        }
+        if let Some(id) = data["switch_to"].as_str() {
+            let id = id.to_string();
+            if let Some(p) = self.project.clone() {
+                self.load_sessions(&p, cx);
+            }
+            self.select_session(id, cx);
+        }
     }
 
     fn select_session(&mut self, id: String, cx: &mut Context<Self>) {
@@ -538,6 +627,8 @@ impl AppView {
         self.unread.remove(&id);
         self.session = Some(id.clone());
         self.load_model(&id, cx);
+        self.commands = None;
+        self.load_commands(cx);
         cx.notify();
     }
 
@@ -590,10 +681,9 @@ impl AppView {
                         command,
                     },
                     cx,
-                    |view, r: anyhow::Result<serde_json::Value>, _| {
-                        if let Err(e) = r {
-                            view.notice = Some((true, format!("Couldn't send: {e}").into()));
-                        }
+                    |view, r: anyhow::Result<serde_json::Value>, cx| match r {
+                        Ok(data) => view.apply_command_result(&data, cx),
+                        Err(e) => view.notice = Some((true, format!("Couldn't send: {e}").into())),
                     },
                 );
             }
@@ -1436,7 +1526,96 @@ impl AppView {
                         .child(text.clone()),
                 )
                 .into_any_element(),
+            Item::Command { input, ok, text } => row
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if *ok { theme.border } else { theme.warning })
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_family("monospace")
+                                .text_color(theme.muted_foreground)
+                                .child(input.clone()),
+                        )
+                        .child(TextView::markdown(
+                            SharedString::from(format!("cmd-{sid}-{ix}")),
+                            text.clone(),
+                        )),
+                )
+                .into_any_element(),
         }
+    }
+
+    fn render_command_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let matches = self.command_matches(cx);
+        if matches.is_empty() {
+            return div().into_any_element();
+        }
+        let theme = cx.theme();
+        let mut menu = v_flex()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .py_1();
+        for c in matches {
+            let name = c.name.clone();
+            let host_only = c.support.as_deref() == Some("host");
+            let tag = match c.source.as_str() {
+                "builtin" => "pi",
+                "extension" => "extension",
+                "prompt" => "template",
+                "skill" => "skill",
+                other => other,
+            }
+            .to_string();
+            menu = menu.child(
+                h_flex()
+                    .id(SharedString::from(format!("cmd-menu-{}", c.name)))
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|el| el.bg(theme.list_hover))
+                    .child(div().font_family("monospace").child(format!("/{}", c.name)))
+                    .when_some(c.args.clone(), |el, a| {
+                        el.child(div().text_color(theme.muted_foreground).child(a))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(theme.muted_foreground)
+                            .child(c.description.clone().unwrap_or_default()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if host_only {
+                                theme.warning
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(if host_only {
+                                "host terminal".to_string()
+                            } else {
+                                tag
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let text = format!("/{name} ");
+                        this.prompt
+                            .update(cx, |s, cx| s.set_value(text, window, cx));
+                        cx.notify();
+                    })),
+            );
+        }
+        menu.into_any_element()
     }
 
     fn render_main(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1677,6 +1856,7 @@ impl AppView {
                         ),
                 )
             })
+            .child(self.render_command_menu(cx))
             .child(Textarea::new(&self.prompt))
             .child(
                 h_flex()
@@ -1848,4 +2028,26 @@ fn notify_settled(title: &str) {
             .body(&title)
             .show();
     });
+}
+
+/// Save a file a command sent (`/export`) to the Downloads folder.
+fn save_download(name: &str, base64: &str) -> anyhow::Result<std::path::PathBuf> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(base64)?;
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    let dir = home
+        .as_ref()
+        .map(|h| h.join("Downloads"))
+        .filter(|d| d.is_dir())
+        .or(home)
+        .ok_or_else(|| anyhow::anyhow!("no home folder"))?;
+    // Only the file name from the host, never its path.
+    let file = std::path::Path::new(name)
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("bad file name"))?;
+    let path = dir.join(file);
+    std::fs::write(&path, bytes)?;
+    Ok(path)
 }

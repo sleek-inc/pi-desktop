@@ -69,6 +69,15 @@ pub enum AppRequest {
         #[ts(optional)]
         pull_request: Option<u32>,
     },
+    /// Slash commands a session can run: pi's built-ins as the host runs
+    /// them, plus the session's extension, prompt-template and skill commands
+    /// (those are known once pi has run in the project).
+    ListCommands {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        session_id: Option<String>,
+    },
     /// Open pull requests of a project, through the GitHub CLI on the host.
     ListPullRequests {
         project_id: String,
@@ -144,6 +153,33 @@ pub struct SessionDiff {
     pub commits: u32,
     pub branch: String,
     pub base: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CommandInfo {
+    /// Without the slash: `model`, `fix-tests`, `skill:pdf`.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub args: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
+    /// `builtin`, `extension`, `prompt` or `skill`.
+    pub source: String,
+    /// Built-ins: `full`, `adapted` (works, Pi Desktop's way) or `host`
+    /// (needs a terminal on the host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub support: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CommandList {
+    pub builtins: Vec<CommandInfo>,
+    pub commands: Vec<CommandInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

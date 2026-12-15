@@ -16,6 +16,7 @@ tokio.workspace = true
 anyhow.workspace = true
 gpui-kit = "1"
 notify-rust = "4.19.0"
+base64 = "0.23"
 
 [features]
 # Lets scripts drive the app and take screenshots (debug builds).

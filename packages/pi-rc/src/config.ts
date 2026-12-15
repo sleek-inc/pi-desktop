@@ -69,3 +69,20 @@ export function findPiPackage(): string | undefined {
   }
   return undefined;
 }
+
+/** pi's package folder from the running pi's entry point (`/changelog`). */
+export function piPackageFromProcess(): string | undefined {
+  let d = dirname(realpathSync(process.argv[1] ?? "."));
+  for (let i = 0; i < 6; i++) {
+    const pkg = join(d, "package.json");
+    if (existsSync(pkg)) {
+      try {
+        if ((JSON.parse(readFileSync(pkg, "utf8")) as { name?: string }).name === "@earendil-works/pi-coding-agent") return d;
+      } catch {
+        // keep looking
+      }
+    }
+    d = dirname(d);
+  }
+  return undefined;
+}

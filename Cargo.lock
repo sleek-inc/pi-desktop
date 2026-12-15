@@ -6126,6 +6126,7 @@ name = "pi-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "gpui-kit",
  "notify-rust",
  "pi-client",
@@ -6140,6 +6141,7 @@ name = "pi-desktop-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "clap",
  "pi-client",
  "pi-protocol",

@@ -6,7 +6,7 @@
 
 import { type ExtensionAPI, type ExtensionContext, SessionManager } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
-import { piCommandFromProcess, resolveSettings } from "./config.ts";
+import { piCommandFromProcess, piPackageFromProcess, resolveSettings } from "./config.ts";
 import { RelayLink } from "./relay-link.ts";
 import { statusLines, type Style } from "./status.ts";
 import { type PastSession, Supervisor } from "./supervisor.ts";
@@ -60,6 +60,7 @@ export default function piRc(pi: ExtensionAPI) {
       capacity: settings.capacity,
       model: settings.model,
       pi: piCommandFromProcess(),
+      piPackageDir: piPackageFromProcess(),
       history,
     });
     await sup.init();

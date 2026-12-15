@@ -223,6 +223,50 @@ describe("supervisor", () => {
     assert.equal(ok.ok, true, ok.error);
   });
 
+  it("runs pi's built-in slash commands and ! shell input itself", async () => {
+    const r = await sup.handle({ op: "start_session", project_id: project("notes").id });
+    assert.equal(r.ok, true, r.error);
+    const sid = (r.data as SessionSummary).id;
+    const send = (message: string) => sup.handle({ op: "rpc", session_id: sid, command: { type: "prompt", message } });
+    const last = (type: string) =>
+      [...events].reverse().find((e) => e.session_id === sid && (e.body.data as { type?: string }).type === type)?.body.data as
+        | Record<string, unknown>
+        | undefined;
+
+    const stats = await send("/session");
+    assert.equal((stats.data as { disposition: string }).disposition, "handled");
+    assert.equal(last("rc_command")!.input, "/session");
+    assert.match(String(last("rc_command")!.text), /Messages \| 1 yours/);
+
+    const model = await send("/model model-2");
+    assert.equal(model.ok, true);
+    assert.match(String(last("rc_command")!.text), /fake\/model-2/);
+
+    const copy = await send("/copy");
+    assert.equal((copy.data as { copy: string }).copy, "pong");
+
+    const share = await send("/share");
+    assert.equal(last("rc_command")!.ok, false);
+    assert.match(String(last("rc_command")!.text), /pi --continue/);
+    assert.equal(share.ok, true);
+
+    const bang = await send("!ls -la");
+    assert.equal((bang.data as { exitCode: number }).exitCode, 0);
+    assert.equal(last("rc_bash")!.status, "done");
+    assert.equal(last("bash_execution_update")!.delta, "ran ls -la\n");
+
+    // Everything else goes to pi, which runs extension commands, templates and skills.
+    const before = events.length;
+    const greet = await send("/greet");
+    assert.equal((greet.data as { disposition: string }).disposition, "started");
+    await waitFor(() => events.slice(before).some((e) => e.session_id === sid && e.kind === "settled"));
+
+    const list = await sup.handle({ op: "list_commands", project_id: project("notes").id, session_id: sid });
+    const data = list.data as { builtins: { name: string }[]; commands: { name: string }[] };
+    assert.ok(data.builtins.some((b) => b.name === "fork"));
+    assert.deepEqual(data.commands.map((c) => c.name), ["greet"]);
+  });
+
   it("continues seq numbering from the relay's heads", () => {
     const notes = sup.sessions().find((s) => s.project_id === project("notes").id)!;
     const missing = sup.reconcile({ [notes.id]: 1000 });

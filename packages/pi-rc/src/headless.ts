@@ -51,6 +51,7 @@ const sup = new Supervisor({
   // reach pi itself.
   pi: { cmd: values.pi ?? "pi", args: [] },
   history,
+  piPackageDir: piPkg,
   log: (m) => {
     if (!process.stdout.isTTY) console.log(`[pi-rc] ${m}`);
   },

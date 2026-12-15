@@ -74,6 +74,22 @@ starts a new one in its own worktree. Enter sends; while pi works, Send queues
 a follow-up and Steer interrupts with new guidance; Stop aborts the run. Linux
 builds need the usual GPUI libraries (xkbcommon, wayland, vulkan, fontconfig).
 
+**Slash commands.** Typing `/` in the composer lists every command the
+session has: your extensions, prompt templates and `/skill:` commands (pi
+runs those itself) and pi's built-ins, which pi's RPC mode doesn't handle, so
+the host runs them: `/model`, `/thinking`, `/name`, `/session`, `/tree`,
+`/compact`, `/copy` (to your clipboard), `/export` (a copy is saved to your
+Downloads), `/trust`, `/reload` (restarts pi), `/changelog`, `/hotkeys`,
+`/quit`, `/settings` (read-only). `/new`, `/resume`, `/fork`, `/clone` and
+`/import` work the Pi Desktop way: each new session gets its own worktree, and
+a fork or clone starts with a copy of the source's files. `!command` runs a
+shell command in the session's worktree and `!!command` keeps its output out
+of the context, as in pi. `/share`, `/bug`, `/login` and `/logout` change or
+upload things on the host and need pi's terminal there, so they explain how
+instead. Extensions' own commands such as `/mcp` run as pi defines them, and
+their dialogs appear as cards in the transcript. `pdctl send <session>
+"/command"` does the same from a terminal.
+
 **Finishing work.** The Changes button (or `pdctl diff` / `pdctl finish`)
 shows the session's branch against its base, including uncommitted and new
 files, and offers three ways out: *Commit and merge* into the project's

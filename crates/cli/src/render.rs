@@ -75,6 +75,36 @@ impl Renderer {
                     self.line(&format!("\x1b[31m  ✗ {}\x1b[0m", summarize(&rec["result"])));
                 }
             }
+            "rc_command" => {
+                let input = rec["input"].as_str().unwrap_or("");
+                let text = rec["text"].as_str().unwrap_or("");
+                let mark = if rec["ok"].as_bool() == Some(false) {
+                    "\x1b[33m"
+                } else {
+                    "\x1b[1m"
+                };
+                self.line(&format!("{mark}{input}\x1b[0m\n{text}"));
+            }
+            "rc_bash" if rec["status"] == "start" => {
+                let bang = if rec["exclude"].as_bool() == Some(true) {
+                    "!!"
+                } else {
+                    "!"
+                };
+                self.line(&format!(
+                    "\x1b[35m{bang}\x1b[0m {}",
+                    rec["command"].as_str().unwrap_or("")
+                ));
+            }
+            "rc_bash" => {
+                if let Some(code) = rec["exitCode"].as_i64().filter(|c| *c != 0) {
+                    self.line(&dim(&format!("exit {code}")));
+                }
+            }
+            "bash_execution_update" => {
+                print!("{}", rec["delta"].as_str().unwrap_or(""));
+                let _ = std::io::stdout().flush();
+            }
             "rc_session_state" => {
                 let state = rec["state"].as_str().unwrap_or("?");
                 if matches!(state, "crashed" | "stopped") {

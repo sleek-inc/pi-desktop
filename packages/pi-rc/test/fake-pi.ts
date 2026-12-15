@@ -23,7 +23,29 @@ function handle(cmd: { id?: string; type: string; message?: string }) {
     out({ id: cmd.id, type: "response", command: cmd.type, success: true, data });
   switch (cmd.type) {
     case "get_state":
-      return respond({ sessionId, cwd: process.cwd() });
+      return respond({
+        sessionId,
+        cwd: process.cwd(),
+        sessionFile: `${process.cwd()}/fake-session.jsonl`,
+        model: { provider: "fake", id: "model-1" },
+        thinkingLevel: "medium",
+      });
+    case "get_available_models":
+      return respond({ models: [{ provider: "fake", id: "model-1" }, { provider: "fake", id: "model-2" }] });
+    case "set_model":
+    case "set_session_name":
+      return respond(null);
+    case "get_session_stats":
+      return respond({ userMessages: 1, assistantMessages: 1, toolCalls: 0, tokens: { total: 10 }, cost: 0.01 });
+    case "get_last_assistant_text":
+      return respond({ text: "pong" });
+    case "get_commands":
+      return respond({ commands: [{ name: "greet", description: "Greet", source: "prompt" }] });
+    case "bash": {
+      const c = cmd as { command?: string };
+      out({ type: "bash_execution_update", id: cmd.id, delta: `ran ${c.command}\n` });
+      return respond({ output: `ran ${c.command}\n`, exitCode: 0, cancelled: false, truncated: false });
+    }
     case "prompt": {
       respond({ disposition: "started" });
       if (cmd.message?.includes("write")) writeFileSync("fake-output.txt", "hello\n");

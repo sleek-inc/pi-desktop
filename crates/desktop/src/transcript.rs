@@ -50,6 +50,12 @@ pub enum Item {
     Notice {
         text: String,
     },
+    /// A slash command the host ran (pi's built-ins), with its markdown result.
+    Command {
+        input: String,
+        ok: bool,
+        text: String,
+    },
 }
 
 impl Item {
@@ -65,6 +71,7 @@ impl Item {
             Item::User { text } | Item::Notice { text } => text.clone(),
             Item::Tool { output, .. } => output.clone(),
             Item::Prompt { title, .. } => title.clone(),
+            Item::Command { text, .. } => text.clone(),
         }
     }
 
@@ -308,6 +315,59 @@ impl Transcript {
                     _ => Change::None,
                 }
             }
+            "rc_command" => self.push(Item::Command {
+                input: record["input"].as_str().unwrap_or("").to_string(),
+                ok: record["ok"].as_bool().unwrap_or(true),
+                text: record["text"].as_str().unwrap_or("").to_string(),
+            }),
+            // `!command` run in the session's worktree.
+            "rc_bash" => match record["status"].as_str().unwrap_or("") {
+                "start" => {
+                    self.tools.insert("rc-bash".into(), self.items.len());
+                    let exclude = record["exclude"].as_bool() == Some(true);
+                    self.push(Item::Tool {
+                        call_id: format!("rc-bash-{seq}"),
+                        name: if exclude { "!!".into() } else { "!".into() },
+                        args: clip(record["command"].as_str().unwrap_or("")),
+                        status: ToolStatus::Running,
+                        output: String::new(),
+                        patch: None,
+                    })
+                }
+                status => {
+                    let Some(&i) = self.tools.get("rc-bash") else {
+                        return Change::None;
+                    };
+                    let Some(Item::Tool {
+                        status: st, output, ..
+                    }) = self.items.get_mut(i)
+                    else {
+                        return Change::None;
+                    };
+                    let failed =
+                        status != "done" || record["exitCode"].as_i64().is_some_and(|c| c != 0);
+                    *st = if failed {
+                        ToolStatus::Failed
+                    } else {
+                        ToolStatus::Done
+                    };
+                    if let Some(e) = record["error"].as_str().filter(|e| !e.is_empty()) {
+                        output.push_str(e);
+                    }
+                    Change::Updated(i)
+                }
+            },
+            "bash_execution_update" => {
+                let Some(&i) = self.tools.get("rc-bash") else {
+                    return Change::None;
+                };
+                let Some(Item::Tool { output, .. }) = self.items.get_mut(i) else {
+                    return Change::None;
+                };
+                output.push_str(record["delta"].as_str().unwrap_or(""));
+                *output = tail(std::mem::take(output));
+                Change::Updated(i)
+            }
             "rc_setup" => match record["status"].as_str().unwrap_or("") {
                 "start" => {
                     self.tools.insert("rc-setup".into(), self.items.len());
@@ -511,6 +571,45 @@ mod tests {
         );
         assert_eq!(t.answer("q1", "Allow".into()), Some(0));
         assert!(matches!(&t.items[0], Item::Prompt { answer: Some(a), .. } if a == "Allow"));
+    }
+
+    #[test]
+    fn commands_and_shell() {
+        let mut t = Transcript::default();
+        t.apply(
+            1,
+            &json!({"type": "rc_command", "input": "/session", "ok": true, "text": "| a | b |"}),
+        );
+        assert!(
+            matches!(&t.items[0], Item::Command { input, ok: true, .. } if input == "/session")
+        );
+        t.apply(
+            2,
+            &json!({"type": "rc_bash", "status": "start", "command": "ls", "exclude": false}),
+        );
+        t.apply(
+            3,
+            &json!({"type": "bash_execution_update", "id": "rc-1", "delta": "a\nb\n"}),
+        );
+        t.apply(
+            4,
+            &json!({"type": "rc_bash", "status": "done", "exitCode": 0}),
+        );
+        match &t.items[1] {
+            Item::Tool {
+                name,
+                args,
+                status,
+                output,
+                ..
+            } => {
+                assert_eq!(
+                    (name.as_str(), args.as_str(), *status, output.as_str()),
+                    ("!", "ls", ToolStatus::Done, "a\nb\n")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

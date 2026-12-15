@@ -321,15 +321,52 @@ async fn main() -> Result<()> {
             } else {
                 json!({"type": "prompt", "message": prompt, "streamingBehavior": "followUp"})
             };
-            c.call(
-                &host,
-                &AppRequest::Rpc {
-                    session_id: s.id.clone(),
-                    command,
-                },
-            )
-            .await?;
-            stream(&mut c, &s.id, false, cli.json).await?;
+            let data = c
+                .call(
+                    &host,
+                    &AppRequest::Rpc {
+                        session_id: s.id.clone(),
+                        command,
+                    },
+                )
+                .await?;
+            if data["disposition"] == "handled" {
+                // A command the host or an extension ran: print what it logged, no run follows.
+                let mut r = render::Renderer::new(cli.json);
+                let mut printed = false;
+                for f in c.take_backlog() {
+                    if let Frame::Event(ev) = f
+                        && ev.session_id == s.id
+                    {
+                        let opened = c.open_event(&ev).await?;
+                        r.event(&opened);
+                        printed = true;
+                    }
+                }
+                if !printed {
+                    eprintln!(
+                        "handled by an extension; follow it with `pdctl attach`, and answer its questions in Pi Desktop"
+                    );
+                }
+                println!();
+                if let Some(text) = data["copy"].as_str() {
+                    println!("{text}");
+                }
+                if let (Some(name), Some(b64)) = (
+                    data["download"]["name"].as_str(),
+                    data["download"]["base64"].as_str(),
+                ) {
+                    use base64::Engine;
+                    let file = std::path::Path::new(name).file_name().unwrap_or_default();
+                    std::fs::write(file, base64::engine::general_purpose::STANDARD.decode(b64)?)?;
+                    eprintln!("saved {}", file.to_string_lossy());
+                }
+                if let Some(id) = data["switch_to"].as_str() {
+                    eprintln!("new session {id}: pdctl attach {}", &id[..8.min(id.len())]);
+                }
+            } else {
+                stream(&mut c, &s.id, false, cli.json).await?;
+            }
         }
         Cmd::Attach { session, after } => {
             let s = c.find_session(&host, &session).await?;

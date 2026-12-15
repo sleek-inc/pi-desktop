@@ -239,6 +239,11 @@ impl Conn {
         }
     }
 
+    /// Frames read while waiting for something else, in order.
+    pub fn take_backlog(&mut self) -> Vec<Frame> {
+        self.backlog.drain(..).collect()
+    }
+
     /// Next frame: backlog first, then the socket.
     pub async fn next(&mut self) -> Result<Frame> {
         if let Some(f) = self.backlog.pop_front() {
