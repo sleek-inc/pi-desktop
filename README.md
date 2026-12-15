@@ -183,8 +183,9 @@ when the Apple and Windows certificate secrets are set.
 
 The same tag runs `.github/workflows/npm.yml`, which publishes
 `@sleek-inc/pi-rc`; run it by hand on `main` to publish the version in
-`packages/pi-rc/package.json` without a full release. It uses npm trusted
-publishing, so it needs no token.
+`packages/pi-rc/package.json` without a full release. It needs the
+`NPM_TOKEN` secret until npm's trusted publishing accepts this repository
+([npm/cli#9969](https://github.com/npm/cli/issues/9969)).
 
 To build an installer locally:
 
