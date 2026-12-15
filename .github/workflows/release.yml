@@ -30,7 +30,7 @@ jobs:
         include:
           - os: ubuntu-22.04
             formats: deb,appimage
-          - os: macos-14
+          - os: macos-15
             formats: app,dmg
           - os: macos-15-intel
             formats: app,dmg
@@ -131,7 +131,7 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc

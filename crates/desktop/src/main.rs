@@ -39,7 +39,12 @@ fn main() {
         gpui_kit::init(cx);
         // macOS has no Quit of its own without a menu bar.
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
+        let quit_keys = if cfg!(target_os = "macos") {
+            "cmd-q"
+        } else {
+            "ctrl-q"
+        };
+        cx.bind_keys([KeyBinding::new(quit_keys, Quit, None)]);
         cx.set_menus([Menu::new("Pi Desktop").items([MenuItem::action("Quit Pi Desktop", Quit)])]);
         // One window, so closing it ends the app everywhere.
         cx.on_window_closed(|cx, _| {
