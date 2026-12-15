@@ -44,3 +44,6 @@ section = "devel"
 
 [package.metadata.packager.macos]
 minimumSystemVersion = "12.0"
+# Ad-hoc by default, which Apple silicon needs to run the app at all. The
+# release workflow puts the Developer ID here when it has a certificate.
+signingIdentity = "-"

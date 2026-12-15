@@ -4,6 +4,9 @@ name: Release
 # publishing steps run only when their secrets exist, so a fork or a first
 # run still produces unsigned artifacts on the release.
 #
+# "Run workflow" builds the same installers as a test: they're attached to the
+# run as artifacts, and nothing is released or published.
+#
 # Secrets used when present:
 #   macOS signing and notarization: APPLE_CERTIFICATE (base64 .p12),
 #     APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY, APPLE_ID,
@@ -28,6 +31,8 @@ jobs:
           - os: ubuntu-22.04
             formats: deb,appimage
           - os: macos-14
+            formats: app,dmg
+          - os: macos-15-intel
             formats: app,dmg
           - os: windows-latest
             formats: nsis
@@ -60,15 +65,33 @@ jobs:
           security import cert.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain
           rm cert.p12
-      - name: Package
-        working-directory: crates/desktop
+      - name: Sign with the Developer ID and notarize
+        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
         env:
-          # cargo-packager signs and notarizes on macOS when these are set.
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # cargo-packager reads the identity from its config, and notarizes
+          # when these variables exist, so they're set only with a certificate.
+          perl -pi -e 's/^signingIdentity = .*/signingIdentity = "$ENV{APPLE_SIGNING_IDENTITY}"/' crates/desktop/Cargo.toml
+          for v in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do echo "$v=${!v}" >> "$GITHUB_ENV"; done
+      - name: Package
+        working-directory: crates/desktop
         run: cargo packager --release --formats ${{ matrix.formats }}
+      - name: Check the macOS app starts
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p smoke && hdiutil attach target/packages/*.dmg -mountpoint smoke/dmg -nobrowse -quiet
+          cp -R "smoke/dmg/Pi Desktop.app" smoke/ && hdiutil detach smoke/dmg -quiet
+          codesign --verify --deep --strict --verbose=2 "smoke/Pi Desktop.app"
+          "smoke/Pi Desktop.app/Contents/MacOS/pi-desktop" > smoke/log.txt 2>&1 &
+          pid=$!
+          sleep 15
+          screencapture -x smoke/screen.png || true
+          cat smoke/log.txt
+          kill -0 $pid && kill $pid
       - name: Sign the Windows installer
         if: runner.os == 'Windows' && env.HAS_WINDOWS_CERT == 'true'
         shell: pwsh
@@ -82,6 +105,16 @@ jobs:
             & $signtool.FullName sign /f cert.pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD /fd sha256 /tr http://timestamp.digicert.com /td sha256 $_.FullName
           }
           Remove-Item cert.pfx
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: pi-desktop-${{ matrix.os }}
+          path: |
+            target/packages/*.deb
+            target/packages/*.AppImage
+            target/packages/*.dmg
+            target/packages/*.exe
+            smoke/screen.png
       - uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:

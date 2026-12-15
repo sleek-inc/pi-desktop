@@ -1934,8 +1934,24 @@ pub fn device_name() -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(mac_computer_name)
         .unwrap_or_else(|| "this computer".into());
     format!("Pi Desktop on {host}")
+}
+
+/// The name from System Settings > General > Sharing.
+#[cfg(target_os = "macos")]
+fn mac_computer_name() -> Option<String> {
+    let out = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mac_computer_name() -> Option<String> {
+    None
 }
 
 /// The branch diff with the ways to finish a session's work.

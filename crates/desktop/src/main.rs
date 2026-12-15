@@ -7,6 +7,8 @@ mod transcript;
 
 use gpui_kit::*;
 
+actions!(pi_desktop, [Quit]);
+
 fn main() {
     // The relay client runs on tokio; GPUI keeps its own executor.
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -35,6 +37,17 @@ fn main() {
     let mut links_rx = Some(links_rx);
     app.run(move |cx| {
         gpui_kit::init(cx);
+        // macOS has no Quit of its own without a menu bar.
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
+        cx.set_menus([Menu::new("Pi Desktop").items([MenuItem::action("Quit Pi Desktop", Quit)])]);
+        // One window, so closing it ends the app everywhere.
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -52,6 +65,7 @@ fn main() {
             cx.new(|cx| app::AppView::new(handle.clone(), links, window, cx))
         })
         .detach_and_log_err(cx);
+        cx.activate(true);
     });
     drop(runtime);
 }
