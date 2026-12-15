@@ -184,7 +184,7 @@ when the Apple and Windows certificate secrets are set.
 The same tag runs `.github/workflows/npm.yml`, which publishes
 `@sleek-inc/pi-rc`; run it by hand on `main` to publish the version in
 `packages/pi-rc/package.json` without a full release. It uses npm trusted
-publishing once that is configured, and the `NPM_TOKEN` secret until then.
+publishing, so it needs no token.
 
 To build an installer locally:
 

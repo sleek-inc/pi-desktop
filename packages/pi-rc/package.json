@@ -1,6 +1,6 @@
 {
   "name": "@sleek-inc/pi-rc",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "pi --rc: serve a folder of codebases to Pi Desktop as remote projects",
   "license": "MIT",
   "type": "module",
@@ -23,7 +23,7 @@
     ]
   },
   "bin": {
-    "pi-rc-headless": "./dist/headless.js"
+    "pi-rc-headless": "dist/headless.js"
   },
   "files": [
     "src",
