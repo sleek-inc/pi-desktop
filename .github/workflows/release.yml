@@ -44,6 +44,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - name: Linux libraries
         if: runner.os == 'Linux'
         run: |
@@ -83,7 +85,9 @@ jobs:
       - name: Check the macOS app starts
         if: runner.os == 'macOS'
         run: |
-          mkdir -p smoke && hdiutil attach target/packages/*.dmg -mountpoint smoke/dmg -nobrowse -quiet
+          mkdir -p smoke/dmg
+          yes | PAGER=cat hdiutil attach target/packages/*.dmg -mountpoint "$PWD/smoke/dmg" -nobrowse > /dev/null || true
+          ls smoke/dmg
           cp -R "smoke/dmg/Pi Desktop.app" smoke/ && hdiutil detach smoke/dmg -quiet
           codesign --verify --deep --strict --verbose=2 "smoke/Pi Desktop.app"
           "smoke/Pi Desktop.app/Contents/MacOS/pi-desktop" > smoke/log.txt 2>&1 &
