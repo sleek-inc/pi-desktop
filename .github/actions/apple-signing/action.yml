@@ -1,0 +1,66 @@
+name: Apple signing
+description: >-
+  Puts the Developer ID certificate in a temporary keychain and the
+  notarization key on disk. Later steps get APPLE_SIGNING_IDENTITY for
+  codesign, and APPLE_API_KEY, APPLE_API_ISSUER and APPLE_API_KEY_PATH, which
+  cargo-packager reads to notarize.
+
+inputs:
+  certificate:
+    description: Developer ID Application certificate and key, a base64 .p12
+    required: true
+  certificate-password:
+    description: Password of the .p12
+    required: true
+  api-key:
+    description: App Store Connect API key, the text of the .p8
+    required: true
+  api-key-id:
+    description: Key ID of the API key
+    required: true
+  api-issuer:
+    description: Issuer ID of the API key
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        CERTIFICATE: ${{ inputs.certificate }}
+        CERTIFICATE_PASSWORD: ${{ inputs.certificate-password }}
+        API_KEY: ${{ inputs.api-key }}
+        API_KEY_ID: ${{ inputs.api-key-id }}
+        API_ISSUER: ${{ inputs.api-issuer }}
+      run: |
+        # Without these cargo-packager only warns and skips notarization.
+        for v in CERTIFICATE_PASSWORD API_KEY API_KEY_ID API_ISSUER; do
+          [ -n "${!v}" ] || { echo "::error::APPLE_CERTIFICATE is set, but the secret for $v is missing. Run scripts/setup-macos-signing.sh"; exit 1; }
+        done
+        umask 077
+        dir="$RUNNER_TEMP/apple-signing"
+        keychain="$dir/signing.keychain-db"
+        mkdir -p "$dir"
+
+        password=$(openssl rand -hex 16)
+        security create-keychain -p "$password" "$keychain"
+        # A new keychain locks after five idle minutes, less than a cold build.
+        security set-keychain-settings -lut 21600 "$keychain"
+        security unlock-keychain -p "$password" "$keychain"
+        printf '%s' "$CERTIFICATE" | base64 --decode > "$dir/cert.p12"
+        security import "$dir/cert.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign > /dev/null
+        rm "$dir/cert.p12"
+        security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+        security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+
+        identity=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
+        [ -n "$identity" ] || { echo "::error::No valid Developer ID Application identity in APPLE_CERTIFICATE"; security find-identity -p codesigning "$keychain"; exit 1; }
+        echo "Signing as $identity"
+
+        printf '%s\n' "$API_KEY" > "$dir/AuthKey.p8"
+        {
+          echo "APPLE_SIGNING_IDENTITY=$identity"
+          echo "APPLE_API_KEY=$API_KEY_ID"
+          echo "APPLE_API_ISSUER=$API_ISSUER"
+          echo "APPLE_API_KEY_PATH=$dir/AuthKey.p8"
+        } >> "$GITHUB_ENV"

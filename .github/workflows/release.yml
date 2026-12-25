@@ -8,9 +8,9 @@ name: Release
 # run as artifacts, and nothing is released or published.
 #
 # Secrets used when present:
-#   macOS signing and notarization: APPLE_CERTIFICATE (base64 .p12),
-#     APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY, APPLE_ID,
-#     APPLE_PASSWORD (app-specific), APPLE_TEAM_ID
+#   macOS signing and notarization, set by scripts/setup-macos-signing.sh:
+#     APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD,
+#     APPLE_API_KEY_P8 (text of the key), APPLE_API_KEY_ID, APPLE_API_ISSUER
 #   Windows signing: WINDOWS_CERTIFICATE (base64 .pfx), WINDOWS_CERTIFICATE_PASSWORD
 # npm.yml publishes @sleek-inc/pi-rc from the same tag.
 on:
@@ -56,32 +56,32 @@ jobs:
       - run: cargo install cargo-packager --locked
       - name: Import the Apple certificate
         if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-        run: |
-          echo "$APPLE_CERTIFICATE" | base64 --decode > cert.p12
-          security create-keychain -p ci build.keychain
-          security default-keychain -s build.keychain
-          security unlock-keychain -p ci build.keychain
-          security import cert.p12 -k build.keychain -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k ci build.keychain
-          rm cert.p12
-      - name: Sign with the Developer ID and notarize
+        uses: ./.github/actions/apple-signing
+        with:
+          certificate: ${{ secrets.APPLE_CERTIFICATE }}
+          certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          api-key: ${{ secrets.APPLE_API_KEY_P8 }}
+          api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          api-issuer: ${{ secrets.APPLE_API_ISSUER }}
+      - name: Use the Developer ID
         if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          # cargo-packager reads the identity from its config, and notarizes
-          # when these variables exist, so they're set only with a certificate.
-          perl -pi -e 's/^signingIdentity = .*/signingIdentity = "$ENV{APPLE_SIGNING_IDENTITY}"/' crates/desktop/Cargo.toml
-          for v in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do echo "$v=${!v}" >> "$GITHUB_ENV"; done
+        # cargo-packager reads the identity only from its config.
+        run: perl -pi -e 's/^signingIdentity = .*/signingIdentity = "$ENV{APPLE_SIGNING_IDENTITY}"/' crates/desktop/Cargo.toml
       - name: Package
         working-directory: crates/desktop
+        # Notarizing waits for Apple: usually minutes, but a team's first
+        # submissions can be held for longer.
+        timeout-minutes: 120
         run: cargo packager --release --formats ${{ matrix.formats }}
+      - name: Notarize the disk image
+        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
+        # cargo-packager notarizes the app inside, but only signs the .dmg.
+        timeout-minutes: 120
+        run: |
+          for dmg in target/packages/*.dmg; do
+            scripts/notarize.sh "$dmg"
+            xcrun stapler staple "$dmg"
+          done
       - name: Check the macOS app starts
         if: runner.os == 'macOS'
         run: |
@@ -90,6 +90,15 @@ jobs:
           ls smoke/dmg
           cp -R "smoke/dmg/Pi Desktop.app" smoke/ && hdiutil detach smoke/dmg -quiet
           codesign --verify --deep --strict --verbose=2 "smoke/Pi Desktop.app"
+          if [ "$HAS_APPLE_CERT" = true ]; then
+            # What Gatekeeper decides when someone opens a downloaded copy.
+            xcrun stapler validate "smoke/Pi Desktop.app"
+            spctl --assess --type execute -vv "smoke/Pi Desktop.app"
+            for dmg in target/packages/*.dmg; do
+              xcrun stapler validate "$dmg"
+              spctl --assess --type open --context context:primary-signature -vv "$dmg"
+            done
+          fi
           "smoke/Pi Desktop.app/Contents/MacOS/pi-desktop" > smoke/log.txt 2>&1 &
           pid=$!
           sleep 15
@@ -140,6 +149,8 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
+    env:
+      HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -148,6 +159,24 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release --locked --target ${{ matrix.target }} -p pi-desktop-cli -p pi-relay
+      - name: Import the Apple certificate
+        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
+        uses: ./.github/actions/apple-signing
+        with:
+          certificate: ${{ secrets.APPLE_CERTIFICATE }}
+          certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          api-key: ${{ secrets.APPLE_API_KEY_P8 }}
+          api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          api-issuer: ${{ secrets.APPLE_API_ISSUER }}
+      - name: Sign and notarize the macOS binaries
+        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
+        timeout-minutes: 120
+        # A bare binary can't carry a stapled ticket; macOS looks it up online.
+        run: |
+          cd target/${{ matrix.target }}/release
+          codesign --force --options runtime --timestamp -s "$APPLE_SIGNING_IDENTITY" pdctl pi-relay
+          zip "$RUNNER_TEMP/cli.zip" pdctl pi-relay
+          "$GITHUB_WORKSPACE/scripts/notarize.sh" "$RUNNER_TEMP/cli.zip"
       - name: Archive
         shell: bash
         run: |

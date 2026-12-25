@@ -211,7 +211,10 @@ session in a worktree at the PR's head, diffed against its merge base.
 Tagging `v*` runs `.github/workflows/release.yml`: installers for Linux
 (.deb, AppImage), macOS (.app, .dmg) and Windows (NSIS), `pdctl` and
 `pi-relay` binaries, and the relay image on GHCR. Signing and notarization run
-when the Apple and Windows certificate secrets are set.
+when the Apple and Windows certificate secrets are set. For macOS, the Apple
+Developer team's Account Holder runs `scripts/setup-macos-signing.sh` once on a
+Mac: it walks through making the Developer ID certificate and the notarization
+key, checks them, and stores the secrets.
 
 The same tag runs `.github/workflows/npm.yml`, which publishes
 `@sleek-inc/pi-rc`; run it by hand on `main` to publish the version in
