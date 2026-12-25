@@ -8,7 +8,8 @@
 # Developer ID Application certificate and an App Store Connect API key on
 # Apple's site, checks both, and stores them as GitHub Actions secrets with gh.
 # Nothing secret is printed. The files stay in ~/.pi-desktop-signing: running
-# this again picks up where it stopped.
+# this again picks up where it stopped. It never deletes anything from there,
+# since Apple's files can be saved straight into it.
 set -euo pipefail
 
 repo=${PI_DESKTOP_REPO:-sleek-inc/pi-desktop}
@@ -28,6 +29,8 @@ ask_file() {
   [ -f "$path" ] || die "No file at: $path"
   printf '%s' "$path"
 }
+# Copies a file into place, unless it's already the same file.
+keep() { [ "$1" -ef "$2" ] || cp "$1" "$2"; }
 
 [ "$(uname)" = Darwin ] || die "Run this on a Mac."
 command -v gh > /dev/null || die "Install the GitHub CLI first: brew install gh && gh auth login"
@@ -37,6 +40,9 @@ command -v gh > /dev/null || die "Install the GitHub CLI first: brew install gh 
 umask 077
 mkdir -p "$dir"
 cd "$dir"
+work=$(mktemp -d)
+keychain=$work/check.keychain-db
+trap 'security delete-keychain "$keychain" 2> /dev/null || true; rm -rf "$work"' EXIT
 
 if [ ! -f key.pem ]; then
   $openssl genrsa -out key.pem 2048 2> /dev/null
@@ -58,12 +64,12 @@ TEXT
     die "That isn't a Developer ID Application certificate. Create one of that type and run this again."
   [ "$($openssl x509 -inform DER -in "$cer" -noout -pubkey)" = "$($openssl rsa -in key.pem -pubout 2> /dev/null)" ] ||
     die "That certificate was made from another request. Use $dir/request.certSigningRequest and run this again."
-  cp "$cer" developer-id.cer
+  keep "$cer" developer-id.cer
 fi
-$openssl x509 -inform DER -in developer-id.cer -out cert.pem
-$openssl x509 -in cert.pem -noout -checkend 0 > /dev/null || die "The certificate has expired. Delete $dir and run this again."
+$openssl x509 -inform DER -in developer-id.cer -out "$work/cert.pem"
+$openssl x509 -in "$work/cert.pem" -noout -checkend 0 > /dev/null || die "The certificate has expired. Delete $dir and run this again."
 
-if ! ls AuthKey_*.p8 > /dev/null 2>&1 || [ ! -f issuer ]; then
+if [ ! -f api-key-file ] || [ ! -f issuer ]; then
   say "2. Create the notarization key"
   cat <<TEXT
 App Store Connect is opening at Users and Access > Integrations > Team Keys.
@@ -81,37 +87,34 @@ TEXT
   read -r -p "Paste the Issuer ID and press Return: " issuer < /dev/tty
   issuer=$(printf '%s' "$issuer" | tr -d '[:space:]')
   [[ $issuer =~ ^[0-9a-fA-F-]{36}$ ]] || die "An Issuer ID looks like 57246542-96fe-1a63-e053-0824d011072a."
-  rm -f AuthKey_*.p8
-  cp "$p8" .
+  name=$(basename "$p8")
+  keep "$p8" "$name"
+  printf '%s' "$name" > api-key-file
   printf '%s' "$issuer" > issuer
 fi
-p8=$(ls AuthKey_*.p8 | head -1)
+p8=$(cat api-key-file)
+[ -f "$p8" ] || die "$dir/$p8 is missing. Put it back, or rm $dir/api-key-file and run this again."
 key_id=${p8#AuthKey_}
 key_id=${key_id%.p8}
 key_id=${key_id%% *} # "AuthKey_ABC (1).p8", a second download
 
 say "Checking them"
 # The certificate's own issuer goes along, so the runner can build the chain.
-issuer_hash=$($openssl x509 -in cert.pem -noout -issuer_hash)
-rm -f issuer.pem
+issuer_hash=$($openssl x509 -in "$work/cert.pem" -noout -issuer_hash)
 for ca in DeveloperIDG2CA DeveloperIDCA; do
-  curl -fsSL "https://www.apple.com/certificateauthority/$ca.cer" -o ca.cer
-  if [ "$($openssl x509 -inform DER -in ca.cer -noout -subject_hash)" = "$issuer_hash" ]; then
-    $openssl x509 -inform DER -in ca.cer -out issuer.pem
+  curl -fsSL "https://www.apple.com/certificateauthority/$ca.cer" -o "$work/ca.cer"
+  if [ "$($openssl x509 -inform DER -in "$work/ca.cer" -noout -subject_hash)" = "$issuer_hash" ]; then
+    $openssl x509 -inform DER -in "$work/ca.cer" -out "$work/issuer.pem"
   fi
 done
-rm -f ca.cer
-[ -f issuer.pem ] || die "The certificate wasn't issued by Apple's Developer ID authority."
+[ -f "$work/issuer.pem" ] || die "The certificate wasn't issued by Apple's Developer ID authority."
 password=$($openssl rand -hex 24)
-$openssl pkcs12 -export -inkey key.pem -in cert.pem -certfile issuer.pem -out signing.p12 -passout "pass:$password"
+$openssl pkcs12 -export -inkey key.pem -in "$work/cert.pem" -certfile "$work/issuer.pem" -out "$work/signing.p12" -passout "pass:$password"
 
 # Sign something with it, from a temporary keychain like the workflow's.
-keychain=$dir/check.keychain-db
-security delete-keychain "$keychain" 2> /dev/null || true
 security create-keychain -p check "$keychain"
-trap 'security delete-keychain "$keychain" 2> /dev/null; rm -f "$dir/check-binary"' EXIT
 security unlock-keychain -p check "$keychain"
-security import signing.p12 -k "$keychain" -P "$password" -T /usr/bin/codesign > /dev/null
+security import "$work/signing.p12" -k "$keychain" -P "$password" -T /usr/bin/codesign > /dev/null
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k check "$keychain" > /dev/null
 identity=$(security find-identity -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)".*/\1/p' | head -1)
 [ -n "$identity" ] || die "macOS doesn't see a signing identity in the certificate."
@@ -126,12 +129,11 @@ else
 fi
 
 say "Saving the secrets to $repo"
-base64 < signing.p12 | tr -d '\n' | gh secret set APPLE_CERTIFICATE --repo "$repo"
+base64 < "$work/signing.p12" | tr -d '\n' | gh secret set APPLE_CERTIFICATE --repo "$repo"
 printf '%s' "$password" | gh secret set APPLE_CERTIFICATE_PASSWORD --repo "$repo"
 gh secret set APPLE_API_KEY_P8 --repo "$repo" < "$p8"
 printf '%s' "$key_id" | gh secret set APPLE_API_KEY_ID --repo "$repo"
 gh secret set APPLE_API_ISSUER --repo "$repo" < issuer
-rm -f signing.p12 cert.pem issuer.pem
 
 say "Done. macOS builds are signed and notarized from the next release run."
 echo "Keep a private backup of $dir: Apple won't give you the key files again."
