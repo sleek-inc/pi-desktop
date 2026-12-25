@@ -52,8 +52,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev libxcb1-dev libx11-xcb-dev \
-            libasound2-dev libzstd-dev
+            libasound2-dev libzstd-dev \
+            xvfb imagemagick mesa-vulkan-drivers
       - run: cargo install cargo-packager --locked
+      - name: Fetch the AppImage launcher
+        if: runner.os == 'Linux'
+        # cargo-packager would download this same file itself, but with mode
+        # 0764, so only its owner could run the app. appimagetool rejects that.
+        # It keeps a copy that's already in its cache.
+        run: |
+          curl -sSLf --retry 5 -o "$RUNNER_TEMP/AppRun" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          echo "f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f  $RUNNER_TEMP/AppRun" | sha256sum --check
+          install -D -m 0755 "$RUNNER_TEMP/AppRun" ~/.cache/.cargo-packager/AppImage/AppRun-x86_64
       - name: Import the Apple certificate
         if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
         uses: ./.github/actions/apple-signing
@@ -82,6 +93,19 @@ jobs:
             scripts/notarize.sh "$dmg"
             xcrun stapler staple "$dmg"
           done
+      - name: Check the AppImage starts
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p smoke
+          Xvfb :99 -screen 0 1280x800x24 &
+          export DISPLAY=:99
+          sleep 2
+          target/packages/*.AppImage > smoke/log.txt 2>&1 &
+          pid=$!
+          sleep 15
+          import -window root smoke/screen.png || true
+          cat smoke/log.txt
+          kill -0 $pid && kill $pid
       - name: Check the macOS app starts
         if: runner.os == 'macOS'
         run: |
